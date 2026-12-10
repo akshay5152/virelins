@@ -195,4 +195,6 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
 
 ## Demo video
 
-_[TODO: link]_. Ends with the decision I'd defend hardest: **no answer without a source.** The app refuses to answer when retrieval finds nothing relevant, and rejects any answer the model can't cite. It sometimes says "not found" when the answer exists, and I'd keep that trade-off.
+[`docs/virelins-demo.mp4`](docs/virelins-demo.mp4) (1 min 50 s): sign-up, upload, a cited answer with its clause highlighted, a table question and a follow-up, the planted "the fee is ₹1" instruction ignored, a "not specified" and a "not found" answer, the overview, a new version replacing the old one, and deletion. The answer texts in this recording come from a local stand-in for Gemini ([`scripts/demo/demo-llm.mjs`](scripts/demo/demo-llm.mjs)); everything else is the running app, and [`scripts/demo/record.py`](scripts/demo/record.py) records it again with a real key.
+
+It ends with the decision I'd defend hardest: **no answer without a source.** The app refuses to answer when retrieval finds nothing relevant, and rejects any answer the model can't cite. It sometimes says "not found" when the answer exists, and I'd keep that trade-off.
