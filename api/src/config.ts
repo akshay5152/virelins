@@ -1,0 +1,71 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import dotenv from "dotenv";
+import { z } from "zod";
+
+// Load the repo-root .env for local dev (`npm run dev` runs from api/).
+// In Docker, env vars come from compose and no file exists here.
+for (const p of [resolve(process.cwd(), ".env"), resolve(process.cwd(), "../.env")]) {
+  if (existsSync(p)) {
+    dotenv.config({ path: p });
+    break;
+  }
+}
+
+const schema = z.object({
+  NODE_ENV: z.string().default("development"),
+  API_PORT: z.coerce.number().int().positive().default(4000),
+  DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+  JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
+  GEMINI_API_KEY: z.string().default(""),
+  LLM_MODELS: z.string().default("gemini-3.5-flash-lite"),
+  COOKIE_SECURE: z
+    .string()
+    .default("false")
+    .transform((v) => v.toLowerCase() === "true"),
+  MAX_UPLOAD_MB: z.coerce.number().positive().default(25),
+  // "local" = on-device model (default). "hash" = deterministic toy embedder for offline tests only.
+  EMBEDDING_PROVIDER: z.enum(["local", "hash"]).default("local"),
+  EMBEDDING_MODEL: z.string().default("Xenova/bge-small-en-v1.5"),
+  MODEL_CACHE_DIR: z.string().default(".cache/models"),
+  // Below this cosine similarity, and with no keyword match, we answer "not found" without asking the LLM.
+  RETRIEVAL_MIN_SCORE: z.coerce.number().min(0).max(1).default(0.62),
+  // Borderline questions (similarity in [RERANK_FROM_SCORE, RETRIEVAL_MIN_SCORE), or a match on a
+  // name only) are decided by a local cross-encoder. "off" disables it.
+  RERANK_MODEL: z.string().default("Xenova/ms-marco-MiniLM-L-6-v2"),
+  RERANK_FROM_SCORE: z.coerce.number().min(0).max(1).default(0.5),
+  RERANK_MIN_SCORE: z.coerce.number().default(-7.5),
+  GEMINI_BASE_URL: z.string().url().default("https://generativelanguage.googleapis.com/v1beta"),
+});
+
+const parsed = schema.safeParse(process.env);
+if (!parsed.success) {
+  console.error("Invalid configuration. Check your .env file (see .env.example):");
+  for (const issue of parsed.error.issues) {
+    console.error(`  - ${issue.path.join(".")}: ${issue.message}`);
+  }
+  process.exit(1);
+}
+
+const env = parsed.data;
+
+export const config = {
+  isProd: env.NODE_ENV === "production",
+  port: env.API_PORT,
+  databaseUrl: env.DATABASE_URL,
+  jwtSecret: env.JWT_SECRET,
+  geminiApiKey: env.GEMINI_API_KEY,
+  llmModels: env.LLM_MODELS.split(",")
+    .map((m) => m.trim())
+    .filter(Boolean),
+  cookieSecure: env.COOKIE_SECURE,
+  maxUploadBytes: Math.floor(env.MAX_UPLOAD_MB * 1024 * 1024),
+  embeddingProvider: env.EMBEDDING_PROVIDER,
+  embeddingModel: env.EMBEDDING_MODEL,
+  modelCacheDir: env.MODEL_CACHE_DIR,
+  retrievalMinScore: env.RETRIEVAL_MIN_SCORE,
+  rerankModel: env.RERANK_MODEL,
+  rerankFromScore: env.RERANK_FROM_SCORE,
+  rerankMinScore: env.RERANK_MIN_SCORE,
+  geminiBaseUrl: env.GEMINI_BASE_URL,
+} as const;
