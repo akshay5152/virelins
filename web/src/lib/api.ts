@@ -35,6 +35,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 export interface User {
   id: string;
   email: string;
+  /** null for accounts created before sign-up asked for a name */
+  name: string | null;
 }
 
 export interface DocumentSummary {
@@ -51,8 +53,6 @@ export interface DocumentSummary {
     uploadedAt: string;
     /** e.g. text that looks like instructions to an AI */
     warnings: string[];
-    /** an overview already exists for this version; showing it costs nothing */
-    hasOverview?: boolean;
   } | null;
   latest: { version: number; status: "processing" | "ready" | "failed"; error: string | null };
 }

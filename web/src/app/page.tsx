@@ -16,7 +16,7 @@ export default function HomePage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // null = a new, not yet started conversation about the selected document
   const [conversationId, setConversationId] = useState<string | null>(null);
-  // Overview shown or hidden, by document version, when the user chose; otherwise a default.
+  // Overview shown or hidden, by document version.
   const [overviewChoice, setOverviewChoice] = useState<Record<string, boolean>>({});
   // Small screens show one panel at a time; wide screens show both and ignore this.
   const [tab, setTab] = useState<Tab>("chat");
@@ -63,13 +63,9 @@ export default function HomePage() {
       ? conversationId
       : null;
 
-  // An overview that was already generated for this version is shown at the start of a new
-  // conversation without being asked for: it's stored, so showing it costs no LLM call. Once the
-  // user opens or closes it, that choice holds for this version until the page is reloaded.
+  // The overview opens only from the header's Overview button, per document version.
   const versionId = selected?.current?.id ?? null;
-  const overviewOpen =
-    versionId !== null &&
-    (overviewChoice[versionId] ?? (openConversation === null && selected?.current?.hasOverview === true));
+  const overviewOpen = versionId !== null && overviewChoice[versionId] === true;
   const chooseOverview = (show: boolean) => {
     if (versionId) setOverviewChoice((choices) => ({ ...choices, [versionId]: show }));
   };
@@ -85,7 +81,9 @@ export default function HomePage() {
       <header className="flex items-center justify-between gap-3 border-b border-rule bg-white px-4 py-2.5 md:px-5">
         <h1 className="text-[17px] font-semibold tracking-tight">Virelins</h1>
         <div className="flex min-w-0 items-center gap-3 text-sm">
-          <span className="hidden truncate text-slate sm:inline">{user.email}</span>
+          <span className="hidden truncate text-slate sm:inline" title={user.email}>
+            {user.name ?? user.email}
+          </span>
           <button onClick={logout} className="rounded-md border border-rule px-3 py-1.5 hover:bg-paper">
             Sign out
           </button>

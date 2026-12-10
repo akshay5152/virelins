@@ -156,8 +156,12 @@ async function call(target: Target, request: Request, cancel: AbortSignal): Prom
         ? await callGemini(target.model, request, signal)
         : await callNvidia(target.model, request, signal);
   } catch (err) {
-    if (!cancel.aborted)
-      console.warn(`[llm] ${target.model}: ${(err as Error).name} after ${Date.now() - started}ms`);
+    if (!cancel.aborted) {
+      // fetch reports network problems as a bare TypeError; the reason (DNS, refused, TLS) is in .cause
+      const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+      const why = cause ? ` (${cause.code ?? cause.message ?? "network error"})` : "";
+      console.warn(`[llm] ${target.model}: ${(err as Error).name}${why} after ${Date.now() - started}ms`);
+    }
     return { ok: false, reason: "temporary" };
   }
 
@@ -179,7 +183,17 @@ async function call(target: Target, request: Request, cancel: AbortSignal): Prom
 
   console.warn(`[llm] ${target.model}: HTTP ${res.status} after ${Date.now() - started}ms`);
   if (res.status === 401 || res.status === 403) {
-    console.error(`[llm] the ${target.provider} API key was rejected`);
+    // The provider's own message says why (revoked, reported as leaked, API not enabled, IP not
+    // allowed); it never contains the key.
+    const reason = await res
+      .json()
+      .then((b: { error?: { message?: string } | string }) =>
+        typeof b.error === "string" ? b.error : b.error?.message,
+      )
+      .catch(() => undefined);
+    console.error(
+      `[llm] the ${target.provider} API key was rejected${reason ? `: ${reason.slice(0, 200)}` : ""}`,
+    );
     return { ok: false, reason: "config" };
   }
   if (res.status === 429 || res.status >= 500) {

@@ -25,6 +25,7 @@ npm run lint          # ESLint (typescript-eslint with type-aware rules, React h
 npm run format        # Prettier
 npm run check         # everything: format check, lint, typecheck, tests
 npm run eval:large -w api   # two 120-page accuracy checks with the real models (look-alikes, split tables, list questions, buried facts)
+npm run eval:answers -w api # 22 questions on samples/rag-test-document.pdf through the real LLM: figures, cited pages, follow-up, list, prompt injection, "not specified" and not-found answers
 ```
 
 ### Local development
@@ -75,6 +76,7 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
 
 1. **Auth & isolation (`api/src/routes/auth.ts`, `api/src/middleware/requireAuth.ts`)**
    - Email/password signup and login using `bcrypt` (cost 12, dummy hash check on unknown emails) and `httpOnly` JWT session cookies.
+   - Sign-up also asks for a name (shown in the header instead of the email) and a mobile number (10–15 digits, stored as digits with an optional leading `+`). The mobile number is account information only: the app sends no SMS and has no phone login.
    - Next.js rewrites `/api/*` to Express so cookies stay same-origin with no CORS surface.
    - Every database query touching documents, versions, chunks, summaries, or messages filters by `user_id` from `currentUserId(req)`. Unauthorized/missing resources return `404` to prevent ID probing.
 
@@ -116,7 +118,7 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
    - **Citation support check (`checkCitationSupport`)**: when a cited sentence states figures (amounts, days, percentages), a citation to a passage that contains none of them is removed if another cited passage does contain them, so the evidence shown actually supports the sentence. Sentences whose figures appear in no cited passage are reported in the debug log.
    - **Timing**: every question logs one line with where the time went, e.g. `[chat] search 21ms · gate pass (similarity) · gemini-3.5-flash-lite 1840ms`, or `answered from the answer cache · no LLM call`. No question or document text is logged. Measured locally: search takes 10–30 ms, about 0.5 s when the reranker is consulted and about 0.9 s for list questions, so most of an answer's time is the Gemini call. Failovers are logged too: `[llm] <model>: HTTP 429 after 120ms`, or `[llm] <model> is slow (>5000ms): also asking <next model>`.
    - **Debugging retrieval**: set `DEBUG_RETRIEVAL=true` to log, as one JSON line per question, the gate decision and every retrieved chunk (id, document id, pages, heading path, similarity, span similarity, keyword match, text) in the order sent to the LLM, then which sources the answer cited. Off by default because it writes questions and document text to the logs.
-   - **Document overviews (`summarize.ts`)**: Generates a cached per-version summary (covering up to 120k chars evenly sampled across the document) with citations and coverage percentage. It is made once per version, on request: requests for the same overview that arrive at the same time share one LLM call, and once it exists, a new conversation shows it without being asked for (read from the database, no LLM call). A new version starts without one.
+   - **Document overviews (`summarize.ts`)**: Generates a cached per-version summary (covering up to 120k chars evenly sampled across the document) with citations and coverage percentage. It is made once per version, on request: requests for the same overview that arrive at the same time share one LLM call, It opens only from the **Overview** button in the conversation header; opening it again reads the stored overview (no LLM call). A new version starts without one.
 
 6. **Real deletion (`api/src/routes/documents.ts`)**
    - `DELETE /documents/:id` hard-deletes the document row; `ON DELETE CASCADE` removes all its versions, chunks, embeddings, cached overviews and every conversation about it, messages included.
@@ -162,7 +164,8 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
 2. **False "not found"**: the gate is calibrated on ~100 questions over 12 documents. Other domains and phrasings will shift similarity scores; too strict hides real answers, too loose sends irrelevant passages to the LLM (still caught by the citation check). Next step: log gate decisions (not content) and recalibrate on real usage.
 3. **Indirect prompt injection**: passages are wrapped as untrusted data, the model is told never to follow them, and suspicious text is flagged on upload, but no prompt-level defence is complete against a determined attacker writing the document.
 4. **Third-party LLM**: selected passages go to Gemini (see decisions). Free-tier quotas and model retirements can also make answers unavailable; the app fails over across `LLM_MODELS` and, if configured, to NVIDIA, and shows a clear "busy" message instead of failing silently.
-5. **Single-process ingestion**: parsing, OCR and embedding run inside the API process. Large concurrent uploads compete for CPU and memory, and an upload in progress during a restart is marked failed (the user re-uploads). Scaling out needs a worker queue.
+5. **Account data has no self-service deletion**: documents and everything taken from them can be deleted, but the account itself (email, name, mobile number) can't be deleted from the app yet. Collecting a mobile number makes that gap matter more; next step is a "Delete my account" action that cascades to everything the account owns.
+6. **Single-process ingestion**: parsing, OCR and embedding run inside the API process. Large concurrent uploads compete for CPU and memory, and an upload in progress during a restart is marked failed (the user re-uploads). Scaling out needs a worker queue.
 
 ---
 

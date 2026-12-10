@@ -179,13 +179,6 @@ export function ChatPanel({
                     page and passage behind each claim. If it doesn&apos;t say, you&apos;ll be told rather
                     than given a guess.
                   </p>
-                  <p className="mt-6 text-sm font-medium">Not sure what&apos;s in it?</p>
-                  <button
-                    onClick={onOpenOverview}
-                    className="mt-2 rounded-full border border-rule bg-white px-3 py-1.5 text-sm hover:border-ink/40"
-                  >
-                    {doc.current?.hasOverview ? "Show the overview" : "Get an overview first"}
-                  </button>
                 </>
               ) : (
                 <>

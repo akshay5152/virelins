@@ -5,8 +5,10 @@ services:
       POSTGRES_USER: virelins
       POSTGRES_PASSWORD: virelins
       POSTGRES_DB: virelins
+    # Only reachable from this machine (local dev, the api container uses the internal network).
+    # Publishing on all interfaces would expose the database, with its default password, to the internet.
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
