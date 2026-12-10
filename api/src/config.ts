@@ -19,6 +19,17 @@ const schema = z.object({
   JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
   GEMINI_API_KEY: z.string().default(""),
   LLM_MODELS: z.string().default("gemini-3.5-flash-lite"),
+  // Optional backup provider: NVIDIA's OpenAI-compatible API. Used only when a key is set.
+  NVIDIA_API_KEY: z.string().default(""),
+  NVIDIA_MODELS: z.string().default("meta/llama-3.3-70b-instruct"),
+  NVIDIA_BASE_URL: z.string().url().default("https://integrate.api.nvidia.com/v1"),
+  // Order in which providers are tried.
+  LLM_PROVIDERS: z.string().default("gemini,nvidia"),
+  // If a model hasn't answered after this long, also ask the next model in the list and use
+  // whichever answers first. 0 turns it off.
+  LLM_HEDGE_MS: z.coerce.number().int().min(0).default(5000),
+  // A single call slower than this counts as failed and the next model is tried.
+  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
   COOKIE_SECURE: z
     .string()
     .default("false")
@@ -75,4 +86,14 @@ export const config = {
   rerankMinScore: env.RERANK_MIN_SCORE,
   debugRetrieval: env.DEBUG_RETRIEVAL,
   geminiBaseUrl: env.GEMINI_BASE_URL,
+  nvidiaApiKey: env.NVIDIA_API_KEY,
+  nvidiaModels: env.NVIDIA_MODELS.split(",")
+    .map((m) => m.trim())
+    .filter(Boolean),
+  nvidiaBaseUrl: env.NVIDIA_BASE_URL.replace(/\/+$/, ""),
+  llmProviders: env.LLM_PROVIDERS.split(",")
+    .map((p) => p.trim().toLowerCase())
+    .filter((p): p is "gemini" | "nvidia" => p === "gemini" || p === "nvidia"),
+  llmHedgeMs: env.LLM_HEDGE_MS,
+  llmTimeoutMs: env.LLM_TIMEOUT_MS,
 } as const;

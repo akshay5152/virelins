@@ -44,6 +44,7 @@ interface DocumentRow {
   cv_created_at: Date | null;
   cv_warnings: string[] | null;
   chunk_count: string | null;
+  has_overview: boolean;
   lv_version: number;
   lv_status: "processing" | "ready" | "failed";
   lv_error: string | null;
@@ -56,6 +57,8 @@ documentsRouter.get("/", async (req, res) => {
             cv.page_count AS cv_page_count, cv.size_bytes AS cv_size_bytes, cv.created_at AS cv_created_at,
             cv.warnings AS cv_warnings,
             (SELECT count(*) FROM chunks c WHERE c.version_id = cv.id) AS chunk_count,
+            EXISTS (SELECT 1 FROM document_summaries s
+                     WHERE s.version_id = cv.id AND s.user_id = d.user_id) AS has_overview,
             lv.version AS lv_version, lv.status AS lv_status, lv.error AS lv_error
        FROM documents d
        LEFT JOIN document_versions cv ON cv.id = d.current_version_id
@@ -84,6 +87,8 @@ documentsRouter.get("/", async (req, res) => {
             chunkCount: Number(r.chunk_count ?? 0),
             uploadedAt: r.cv_created_at,
             warnings: r.cv_warnings ?? [],
+            // an overview was already generated for this version (opening it costs no LLM call)
+            hasOverview: r.has_overview,
           }
         : null,
       // the newest upload, which may still be processing or may have failed

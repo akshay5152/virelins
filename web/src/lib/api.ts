@@ -51,6 +51,8 @@ export interface DocumentSummary {
     uploadedAt: string;
     /** e.g. text that looks like instructions to an AI */
     warnings: string[];
+    /** an overview already exists for this version; showing it costs nothing */
+    hasOverview?: boolean;
   } | null;
   latest: { version: number; status: "processing" | "ready" | "failed"; error: string | null };
 }

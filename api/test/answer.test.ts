@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 process.env.JWT_SECRET ??= "test-secret-test-secret-test-secret-1234";
 process.env.DATABASE_URL ??= "postgres://unused";
 const { keepValidCitations, checkCitationSupport, toCitations } = await import("../src/chat/answer.js");
+const { notSpecifiedSubjects } = await import("../src/chat/retrieve.js");
 type Chunk = Parameters<typeof toCitations>[1][number];
 
 test("citations to sources that don't exist are removed and the rest renumbered 1..n", () => {
@@ -74,5 +75,25 @@ test("each citation keeps its own document, version, pages, section and exact te
       [1, "b", 2, 2, "4. Governance and reporting", "text", governance],
       [2, "a", 1, 1, "3. Fees and invoicing", "text", fees],
     ],
+  );
+});
+
+test("a sentence saying the document doesn't specify the question's subject is recognised", () => {
+  const clause =
+    "This agreement does not specify a named data-protection officer, a fixed cap on aggregate liability, a governing court location, or a guaranteed on-site arrival time for P1 incidents.";
+  assert.deepEqual(notSpecifiedSubjects("Which court has jurisdiction over disputes?", clause), ["court"]);
+  assert.deepEqual(notSpecifiedSubjects("Which courts hear disputes?", clause), ["court"], "plurals match");
+  assert.deepEqual(
+    notSpecifiedSubjects("What is the Provider's registered office address?", clause),
+    [],
+    '"office" is not "officer"',
+  );
+  assert.deepEqual(
+    notSpecifiedSubjects(
+      "Does the provider handle cybersecurity incidents?",
+      "The Provider does not provide cybersecurity incident response.",
+    ),
+    [],
+    "a service the provider doesn't offer is a fact, not a gap in the document",
   );
 });

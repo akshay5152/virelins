@@ -16,7 +16,8 @@ export default function HomePage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // null = a new, not yet started conversation about the selected document
   const [conversationId, setConversationId] = useState<string | null>(null);
-  const [overviewFor, setOverviewFor] = useState<string | null>(null);
+  // Overview shown or hidden, by document version, when the user chose; otherwise a default.
+  const [overviewChoice, setOverviewChoice] = useState<Record<string, boolean>>({});
   // Small screens show one panel at a time; wide screens show both and ignore this.
   const [tab, setTab] = useState<Tab>("chat");
   const [openPicker, setOpenPicker] = useState(0);
@@ -61,6 +62,17 @@ export default function HomePage() {
     conversationId && conversations.some((c) => c.id === conversationId && c.documentId === selected?.id)
       ? conversationId
       : null;
+
+  // An overview that was already generated for this version is shown at the start of a new
+  // conversation without being asked for: it's stored, so showing it costs no LLM call. Once the
+  // user opens or closes it, that choice holds for this version until the page is reloaded.
+  const versionId = selected?.current?.id ?? null;
+  const overviewOpen =
+    versionId !== null &&
+    (overviewChoice[versionId] ?? (openConversation === null && selected?.current?.hasOverview === true));
+  const chooseOverview = (show: boolean) => {
+    if (versionId) setOverviewChoice((choices) => ({ ...choices, [versionId]: show }));
+  };
 
   const open = (doc: DocumentSummary, convId: string | null) => {
     setSelectedId(doc.id);
@@ -127,9 +139,9 @@ export default function HomePage() {
                 setConversationId(id);
                 void refreshConversations();
               }}
-              overviewOpen={overviewFor === selected.id}
-              onOpenOverview={() => setOverviewFor(selected.id)}
-              onCloseOverview={() => setOverviewFor(null)}
+              overviewOpen={overviewOpen}
+              onOpenOverview={() => chooseOverview(true)}
+              onCloseOverview={() => chooseOverview(false)}
             />
           ) : documents ? (
             <NoDocuments

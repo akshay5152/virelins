@@ -9,7 +9,7 @@ those documents, with citations. Built for the ViralLens take-home.
   `/api/*` is rewritten to Express (same-origin cookies, no CORS).
 - `api/` — Express 5 + TypeScript (ESM, `NodeNext` — relative imports end in `.js`).
 - Postgres 16 + pgvector. Raw SQL via `pg` (no ORM). Migrations in `api/migrations/*.sql`.
-- LLM: Gemini via REST, models tried in order from `LLM_MODELS`. Embeddings: local model (384 dims).
+- LLM: Gemini via REST, models tried in order from `LLM_MODELS`; optional NVIDIA backup (OpenAI-compatible, `NVIDIA_API_KEY`). Failover rules live only in `llm.ts` and are covered by `api/test/llm.test.ts`. Embeddings: local model (384 dims).
   Reranker: local cross-encoder, used only for borderline relevance decisions (`chat/rerank.ts`).
 
 ## Project structure (where code goes)

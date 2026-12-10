@@ -1,6 +1,6 @@
 import { type ChatTurn, generate } from "./llm.js";
 import { debugAnswer, debugRetrieval } from "./debug.js";
-import { isListQuestion, retrieve, type RetrievedChunk } from "./retrieve.js";
+import { type GateDecision, isListQuestion, retrieve, type RetrievedChunk } from "./retrieve.js";
 
 /**
  * Question → grounded answer with citations, or an honest "not found".
@@ -49,7 +49,7 @@ const SYSTEM_PROMPT = `You answer questions about the user's own documents. Peop
 Rules:
 1. Use ONLY the information inside the <source> blocks of the latest message. Do not use outside knowledge, and do not guess or fill gaps.
 2. Every sentence that states a fact from the documents must end with a citation like [1] or [2][3], using the source numbers given.
-3. If the sources do not contain the answer, reply with exactly ${NOT_FOUND_TOKEN} and nothing else.
+3. If the sources do not contain the answer, reply with exactly ${NOT_FOUND_TOKEN} and nothing else. Exception: if a source explicitly states that the document does not specify, cover or provide the thing asked about, that statement is the answer: say plainly that it is not specified, cite that source, and do not guess what it might be.
 4. If the sources answer only part of the question, answer that part with citations and say clearly what the documents don't cover.
 5. If sources disagree, say so and cite each side. Never silently pick one.
 6. Copy numbers, dates, amounts and names exactly as written in the sources.
@@ -70,6 +70,7 @@ export async function answerQuestion(opts: {
   documentIds?: string[];
 }): Promise<AnswerResult> {
   const previousQuestion = [...opts.history].reverse().find((m) => m.role === "user")?.content;
+  const started = Date.now();
   const { chunks, relevant, gate } = await retrieve({
     userId: opts.userId,
     question: opts.question,
@@ -79,7 +80,10 @@ export async function answerQuestion(opts: {
 
   debugRetrieval(opts.question, chunks, gate);
 
+  const retrievalMs = Date.now() - started;
+
   if (!chunks.length || !relevant) {
+    logTiming({ retrievalMs, gate });
     return { status: "not_found", content: NOT_FOUND_MESSAGE, citations: [], model: null };
   }
 
@@ -92,7 +96,9 @@ export async function answerQuestion(opts: {
     { role: "user", text: buildPrompt(opts.question, chunks) },
   ]);
 
+  const llmStarted = Date.now();
   const { text, model } = await generate({ system: SYSTEM_PROMPT, turns });
+  logTiming({ retrievalMs, gate, llmMs: Date.now() - llmStarted, model });
 
   if (isNotFound(text)) {
     debugAnswer(opts.question, chunks, { status: "not_found (model)", model, citedSources: [] });
@@ -279,4 +285,17 @@ export function keepValidCitations(text: string, sourceCount: number): { content
     .replace(/[ \t]+([.,;:])/g, "$1")
     .trim();
   return { content, used: order };
+}
+
+/**
+ * One line per question with where the time went, so slow answers can be diagnosed from the
+ * server logs. Durations, the gate's path and the model only: never the question or any text.
+ */
+function logTiming(t: { retrievalMs: number; gate: GateDecision; llmMs?: number; model?: string }) {
+  const parts = [
+    `search ${t.retrievalMs}ms`,
+    `gate ${t.gate.relevant ? "pass" : "stop"} (${t.gate.reason}${t.gate.rerankScore === null ? "" : ", reranker used"})`,
+    t.llmMs === undefined ? "no LLM call" : `${t.model} ${t.llmMs}ms`,
+  ];
+  console.log(`[chat] ${parts.join(" · ")}`);
 }

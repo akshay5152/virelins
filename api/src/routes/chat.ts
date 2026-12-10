@@ -108,6 +108,7 @@ chatRouter.post("/chat", requireAuth, chatLimiter, async (req, res) => {
   // already given for the same question and the same document version can be reused.
   const firstQuestion = history.length === 0;
   let result = firstQuestion ? await cachedAnswer(userId, versionId, question) : null;
+  if (result) console.log("[chat] answered from the answer cache · no LLM call");
   if (result && config.debugRetrieval) {
     console.log(JSON.stringify({ debug: "answer-cache", question, hit: true, status: result.status }));
   }

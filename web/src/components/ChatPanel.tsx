@@ -184,7 +184,7 @@ export function ChatPanel({
                     onClick={onOpenOverview}
                     className="mt-2 rounded-full border border-rule bg-white px-3 py-1.5 text-sm hover:border-ink/40"
                   >
-                    Get an overview first
+                    {doc.current?.hasOverview ? "Show the overview" : "Get an overview first"}
                   </button>
                 </>
               ) : (

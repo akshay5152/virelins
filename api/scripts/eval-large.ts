@@ -1,6 +1,6 @@
 // Accuracy check on a long document with the real local models (embeddings + reranker).
 // Run: npm run eval:large -w api   (needs Postgres; downloads the models on first run)
-// Ingests two 120-page samples for a throwaway user, asks questions built around the
+// Ingests the samples below for a throwaway user, asks questions built around the
 // traps of long documents, prints what reached the model, then deletes everything it created.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -133,6 +133,29 @@ const SUITES: Suite[] = [
     // Known miss: "Can I fly for short trips?" (the document says "journeys under 300 km ... by
     // train or bus rather than by air"); the reranker scores it too low to pass the gate.
     minimum: 12,
+  },
+  {
+    // Questions the document answers by saying the thing is not specified (section 11), next to
+    // ones it doesn't mention at all, which must still stop before the LLM.
+    file: "rag-test-document.pdf",
+    checks: [
+      {
+        kind: "not stated",
+        question: "Which court has jurisdiction over disputes?",
+        answer: "does not specify",
+      },
+      {
+        kind: "not stated",
+        question: "What is the guaranteed P1 on-site arrival time?",
+        answer: "does not specify",
+      },
+    ],
+    offTopic: [
+      "What is the Provider's registered office address?",
+      "What time is it in Tokyo?",
+      "How many vacation days does Google give?",
+    ],
+    minimum: 5,
   },
 ];
 

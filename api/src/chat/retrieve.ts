@@ -42,7 +42,13 @@ export interface RetrievedChunk {
 /** Why the relevance gate decided what it did (for debug logging). */
 export interface GateDecision {
   relevant: boolean;
-  reason: "exact keyword match" | "similarity" | "reranker" | "fallback cutoff" | "below threshold";
+  reason:
+    | "exact keyword match"
+    | "similarity"
+    | "reranker"
+    | "fallback cutoff"
+    | "states not specified"
+    | "below threshold";
   bestSimilarity: number;
   bestSpanSimilarity: number;
   rerankScore: number | null;
@@ -330,6 +336,26 @@ export async function retrieve(opts: {
         : rerankScore >= config.rerankMinScore;
     reason = rerankScore === null ? "fallback cutoff" : "reranker";
   }
+  // "Which court has jurisdiction?" against "This agreement does not specify ... a governing court
+  // location": the passage doesn't name a court, so similarity and the reranker say no, but the
+  // document does answer: it says it isn't specified. That statement goes to the model, which
+  // reports it with a citation instead of a bare "not found".
+  // Only for questions already close to the document's topic (the reranker's band): one shared
+  // word ("time", "court") is too weak on its own, and let "What time is it in Tokyo?" through.
+  if (
+    !relevant &&
+    Math.max(bestSimilarity, bestSpanSimilarity) >= config.rerankFromScore &&
+    chunks.some((c) =>
+      notSpecifiedSubjects(opts.question, c.content).some(
+        // The shared word must be specific to that passage, not a word used all over the
+        // document ("time" in a services contract): at most one other candidate passage has it.
+        (word) => [...fused.values()].filter((e) => mentions(e.row.content, word)).length <= 2,
+      ),
+    )
+  ) {
+    relevant = true;
+    reason = "states not specified";
+  }
   return {
     chunks: chunks.map(({ match: _match, bestSpan: _span, ...chunk }) => chunk),
     relevant,
@@ -421,4 +447,46 @@ async function coverList(
   return scored
     .sort((a, b) => rank(b.entry, b.score) - rank(a.entry, a.score) || b.score - a.score)
     .map((s) => s.entry);
+}
+
+/**
+ * A sentence saying the document doesn't specify or state something. Only verbs about what a text
+ * says: "provide", "include" or "cover" also describe services ("The Provider does not provide
+ * cybersecurity response"), which is a fact about the service, not a gap in the document.
+ */
+const NOT_SPECIFIED =
+  /\b(?:does not|doesn't|do not|did not|is not|are not|isn't|aren't|was not|were not)\s+(?:specify|specified|state|stated|define|defined|mention|mentioned|set out)\b|\bnot (?:specified|stated|defined|mentioned|set out)\b|\bno\s+(?:\w+\s+){1,3}(?:is|are|has been|have been)\s+(?:specified|defined|stated|set out)\b/i;
+
+const QUESTION_NOISE = new Set(
+  "what which when where whom whose does have there their about this that these those with from into under over many much tell give list show find document documents agreement contract policy guaranteed specified".split(
+    " ",
+  ),
+);
+
+/** "Courts", "court's" and "court" are the same word; "office" and "officer" are not. */
+function baseWord(word: string): string {
+  return word.replace(/'s$/, "").replace(/(?:es|s)$/, "");
+}
+
+/**
+ * Words of the question (4+ letters) that appear in a sentence of the passage saying something is
+ * not specified. None means the passage says nothing about the question's subject being missing.
+ */
+export function notSpecifiedSubjects(question: string, passage: string): string[] {
+  const subjects = new Set(words(question).filter((w) => !QUESTION_NOISE.has(w)));
+  if (subjects.size === 0) return [];
+  const found = new Set<string>();
+  for (const sentence of passage.match(/[^.!?]+[.!?]?/g) ?? []) {
+    if (!NOT_SPECIFIED.test(sentence)) continue;
+    for (const w of words(sentence)) if (subjects.has(w)) found.add(w);
+  }
+  return [...found];
+}
+
+function words(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z][a-z'-]{3,}/g) ?? []).map(baseWord);
+}
+
+function mentions(text: string, word: string): boolean {
+  return words(text).includes(word);
 }
