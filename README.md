@@ -13,7 +13,16 @@ cp .env.example .env      # then set GEMINI_API_KEY and JWT_SECRET (32+ chars); 
 docker compose up --build
 ```
 
-Open http://localhost:3000. The first start downloads two small local models (~35 MB embeddings, ~23 MB reranker) into a Docker volume; later starts reuse them.
+Open http://localhost:3000 and create an account (name, mobile number, email, password). The first start downloads two small local models (~35 MB embeddings, ~23 MB reranker) into a Docker volume; later starts reuse them.
+
+`LLM_MODELS` is tried in order; check which models your key offers with `curl "https://generativelanguage.googleapis.com/v1beta/models?key=$GEMINI_API_KEY"` (the default is `gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen`).
+
+**Before deploying** (the server's `.env`):
+
+- `COOKIE_SECURE=true` when the site is served over HTTPS, so the session cookie is never sent over plain HTTP.
+- A long random `JWT_SECRET` (32+ characters), different from your local one.
+- Keep the database private: `docker-compose.yml` publishes Postgres on `127.0.0.1` only; don't open port 5432 in the server's firewall.
+- After changing the answering prompt, clear stored answers once (`DELETE FROM answer_cache;`): the cache doesn't know the prompt changed.
 
 Try it with the files in `samples/` (see `samples/README.md`), or your own documents.
 
@@ -25,7 +34,7 @@ npm run lint          # ESLint (typescript-eslint with type-aware rules, React h
 npm run format        # Prettier
 npm run check         # everything: format check, lint, typecheck, tests
 npm run eval:large -w api   # two 120-page accuracy checks with the real models (look-alikes, split tables, list questions, buried facts)
-npm run eval:answers -w api # 22 questions on samples/rag-test-document.pdf through the real LLM: figures, cited pages, follow-up, list, prompt injection, "not specified" and not-found answers
+npm run eval:answers -w api # 22 questions on samples/rag-test-document.pdf through the real LLM (needs a key in .env and Postgres): figures, cited pages, follow-up, list, prompt injection, "not specified" and not-found answers
 ```
 
 ### Local development
@@ -33,7 +42,7 @@ npm run eval:answers -w api # 22 questions on samples/rag-test-document.pdf thro
 Requires Node 20+ and PostgreSQL 16 with `pgvector` (Docker's `db` service or a hosted Postgres).
 
 ```bash
-cp .env.example .env      # set GEMINI_API_KEY, JWT_SECRET, DATABASE_URL
+cp .env.example .env      # set GEMINI_API_KEY (or NVIDIA_API_KEY), JWT_SECRET, DATABASE_URL
 npm install
 npm run db:up             # skip if using a hosted Postgres
 npm run dev               # api on :4000, web on :3000
@@ -56,9 +65,10 @@ api/                      Express 5 + TypeScript
                           warnings.ts (flags instruction-like text on upload)
     chat/                 retrieve.ts (hybrid search) -> answer.ts (grounded prompt, citations) -> llm.ts (Gemini, NVIDIA backup)
                           rerank.ts (cross-encoder), cache.ts (answer cache), summarize.ts (document overview)
-  scripts/eval-large.ts   accuracy check on two 120-page documents with the real models
     middleware/, lib/     auth guard, JWT cookie, errors
     config.ts, db.ts      env validation, Postgres pool
+  test/                   parser, retrieval, answer, LLM failover and sign-up tests (npm test)
+  scripts/                eval-large.ts (long documents, real models), eval-answers.ts (real LLM answers)
 web/                      Next.js (App Router) + Tailwind
   src/app/                pages: workspace, login, signup
   src/components/         DocumentsPanel, ChatPanel, Answer, OverviewCard, AuthForm
@@ -76,6 +86,7 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
 
 1. **Auth & isolation (`api/src/routes/auth.ts`, `api/src/middleware/requireAuth.ts`)**
    - Email/password signup and login using `bcrypt` (cost 12, dummy hash check on unknown emails) and `httpOnly` JWT session cookies.
+   - Sessions: JWT signed with `JWT_SECRET` (the API refuses to start with fewer than 32 characters), verified as HS256 only, valid 7 days. The cookie is `httpOnly` (scripts can't read it), `sameSite=lax` (not sent on cross-site form posts) and `secure` when `COOKIE_SECURE=true`. Sign-in and sign-up allow 20 attempts per 15 minutes per IP, and a wrong password and an unknown email get the same message in the same time. `helmet` sets the standard security headers.
    - Sign-up also asks for a name (shown in the header instead of the email) and a mobile number (10–15 digits, stored as digits with an optional leading `+`). The mobile number is account information only: the app sends no SMS and has no phone login.
    - Next.js rewrites `/api/*` to Express so cookies stay same-origin with no CORS surface.
    - Every database query touching documents, versions, chunks, summaries, or messages filters by `user_id` from `currentUserId(req)`. Unauthorized/missing resources return `404` to prevent ID probing.
@@ -118,10 +129,10 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
    - **Citation support check (`checkCitationSupport`)**: when a cited sentence states figures (amounts, days, percentages), a citation to a passage that contains none of them is removed if another cited passage does contain them, so the evidence shown actually supports the sentence. Sentences whose figures appear in no cited passage are reported in the debug log.
    - **Timing**: every question logs one line with where the time went, e.g. `[chat] search 21ms · gate pass (similarity) · gemini-3.5-flash-lite 1840ms`, or `answered from the answer cache · no LLM call`. No question or document text is logged. Measured locally: search takes 10–30 ms, about 0.5 s when the reranker is consulted and about 0.9 s for list questions, so most of an answer's time is the Gemini call. Failovers are logged too: `[llm] <model>: HTTP 429 after 120ms`, or `[llm] <model> is slow (>5000ms): also asking <next model>`.
    - **Debugging retrieval**: set `DEBUG_RETRIEVAL=true` to log, as one JSON line per question, the gate decision and every retrieved chunk (id, document id, pages, heading path, similarity, span similarity, keyword match, text) in the order sent to the LLM, then which sources the answer cited. Off by default because it writes questions and document text to the logs.
-   - **Document overviews (`summarize.ts`)**: Generates a cached per-version summary (covering up to 120k chars evenly sampled across the document) with citations and coverage percentage. It is made once per version, on request: requests for the same overview that arrive at the same time share one LLM call, It opens only from the **Overview** button in the conversation header; opening it again reads the stored overview (no LLM call). A new version starts without one.
+   - **Document overviews (`summarize.ts`)**: Generates a cached per-version summary (covering up to 120k chars evenly sampled across the document) with citations and coverage percentage. It is made once per version, on request: requests for the same overview that arrive at the same time share one LLM call. It opens only from the **Overview** button in the conversation header; opening it again reads the stored overview (no LLM call). A new version starts without one.
 
 6. **Real deletion (`api/src/routes/documents.ts`)**
-   - `DELETE /documents/:id` hard-deletes the document row; `ON DELETE CASCADE` removes all its versions, chunks, embeddings, cached overviews and every conversation about it, messages included.
+   - `DELETE /documents/:id` hard-deletes the document row; `ON DELETE CASCADE` removes all its versions, chunks, embeddings, sentence index, cached overviews, cached answers and every conversation about it, messages included. Tests check that nothing is left behind.
 
 ---
 
@@ -135,7 +146,7 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
 - **Versions of one document vs. uploading the new file as a separate document**: the user said "I often upload a newer version of a document. I can't have answers coming from the old one." If an updated file were just another upload, the old and new files would both stay searchable and the old one would keep answering in its conversations. A version tells the system the new file replaces the old one, so the switch can be atomic and the old version's content is deleted. Replacing is an explicit action (**Upload new version**, or the same file name) rather than a guess from similar names or content: names usually change between versions ("policy_v2_final.pdf"), and a wrong guess would either delete a document the user wanted to keep or leave an old one answering. Trade-off: the user has to say which document a file replaces when the name changed, and old versions can't be compared with or restored.
 - **Hard delete vs. soft delete**: Ensures deleted documents and anything quoted from them, including their conversations, are genuinely gone, at the cost of no "undo" / trash bin.
 - **Conversations per document vs. asking across all documents**: Each conversation is about one document, so it's always clear what an answer is based on, and deleting a document cleanly removes its conversations. Trade-off: you can't ask one question across several documents ("which policy covers X?") or compare two documents in one answer; you open each document's conversation instead. The retrieval layer still supports searching several documents, so cross-document chat could be added back as a separate mode.
-- **Answer cache for first questions**: the first question of a conversation is cached per user and per document version (`answer_cache`), so asking the same thing again (ignoring case, spacing and the question mark) returns the earlier answer, with its citations, without calling Gemini. Follow-ups are never cached, because they depend on the conversation. Because the key is the document version, a new version or a delete removes the cached answers with it (ON DELETE CASCADE), so a cached answer can never come from an old version. Trade-off: the exact earlier answer is repeated, even if the model would phrase it differently today.
+- **Answer cache for first questions**: the first question of a conversation is cached per user and per document version (`answer_cache`), so asking the same thing again (ignoring case, spacing and the question mark) returns the earlier answer, with its citations, without calling Gemini. Follow-ups are never cached, because they depend on the conversation. Because the key is the document version, a new version or a delete removes the cached answers with it (ON DELETE CASCADE), so a cached answer can never come from an old version. Trade-offs: the exact earlier answer is repeated, even if the model would phrase it differently today, and an answer stored before a change to the answering prompt keeps being served until the document changes or the cache is cleared (see "Before deploying").
 - **Large documents**: tested on two levels. (1) Generated 60, 150 and 300-page PDFs with facts hidden on late pages: processing took about 0.2 s per page (300 pages ≈ 1 minute, 658 chunks; ~0.3 s per page since the sentence index below) in the background, all 15 facts were ranked first with the right page cited (up to page 300), retrieval stayed under 60 ms, and off-topic questions were still stopped. (2) A harder 120-page handbook (`samples/large-handbook-120.pdf`) built around what actually goes wrong in long documents: a superseded 2024 and a current 2025 per-diem table, notice periods for employees and for contractors in different sections, a vendor table that runs over a page break, questions that don't reuse the document's wording, and "list all" questions whose answer is spread over eight sections. Run it yourself with `npm run eval:large -w api` (real models; this handbook plus the buried-facts one below).
   - What it found: single-fact questions were already right, including the look-alikes (the right section ranks first, the look-alike second, and both carry their headings, so the model can tell 2024 from 2025) and the split table (table chunks repeat their header row, and the citation points at the page the row is on). **List questions were not**: only 1–6 of the 8 departments reached the model, because answers only see the top 8 passages and filler that says "department head" a lot outranked them.
   - What changed: a question with "list", "all", "every" or "each" now gets a wider pool (40 candidates) re-ordered by the cross-encoder, sibling sections of the best matches (same heading family, e.g. "… spending rules", only for series of 2–30 sections) are added, a series is kept together, and the model gets 16 passages instead of 8. Result: 8/8 for all three wordings in about 1 s; the earlier 65 relevant / 30 off-topic question set is unchanged (65/65, 30/30), and off-topic list questions ("List all the planets") are still stopped. The model is also told that a list answer must not claim to be complete: it says these are the items found in the retrieved sections, because retrieval can't prove nothing else in a long document belongs on the list.
@@ -176,8 +187,11 @@ Requests flow one way: `routes -> ingest/chat -> db`. Parsers are pure functions
 - **Main prompts inside the app**: the answering prompt (`SYSTEM_PROMPT` in `api/src/chat/answer.ts`), the overview prompt (`api/src/chat/summarize.ts`) and the shared rule that document text is untrusted data (`UNTRUSTED_SOURCES_RULE`).
 - **One place the AI was wrong & how I caught it**: The AI wrote a header/footer filter for PDFs that removes lines repeated across pages (running titles, page numbers). To match "Page 1" with "Page 2" it ignored digits, and in a long employee table, rows like `E1067 | Pune | ...` look alike once digits are ignored, so real table rows were deleted as if they were footers. Nothing crashed; answers about those rows would simply have been "not found". I caught it by generating a 120-row table PDF and counting the IDs that came out of the parser: some were missing. The fix limits header/footer removal to single-cell lines at the same position on the page, and a test (`api/test/ingest.test.ts`) now asserts all 120 rows survive.
   - A second instance: a later two-column-prose heuristic treated a genuine two-column table with long cells (clause | obligation) as two paragraphs, separating each obligation from its clause. A test PDF built for that case showed it; the rule now requires a long first line and wrapped-sentence continuations, and otherwise keeps the table.
-  - A fourth, found by testing with a reviewer-style PDF: citations for section 4 said "pages 1–2" although its text is only on page 2. The page footer ("… | Page 1", two cells: title and page number) slipped past a filter that only removed single-cell lines, so it became the first text of the chunk after the heading. The same document showed a table row split by a cell that wraps above its row, and the ₹ position read as the letter "n" (a ZapfDingbats symbol). All three are fixed, and `api/test/ingest.test.ts` now checks every chunk's page range against the PDF's own per-page text.
   - A third: the AI reported that the relevance gate stopped 30/30 off-topic questions. Re-running on the full document set showed 3 got through; it had measured after deleting a document. Two were bugs (a lone "2" in "World War 2" counted as an exact code match; a name-only match like "Tokyo" passed automatically), now fixed and covered by the reranker step.
+  - A fourth, found by testing with a reviewer-style PDF: citations for section 4 said "pages 1–2" although its text is only on page 2. The page footer ("… | Page 1", two cells: title and page number) slipped past a filter that only removed single-cell lines, so it became the first text of the chunk after the heading. The same document showed a table row split by a cell that wraps above its row, and the ₹ position read as the letter "n" (a ZapfDingbats symbol). All three are fixed, and `api/test/ingest.test.ts` now checks every chunk's page range against the PDF's own per-page text.
+  - A fifth: to answer "Which court has jurisdiction?" with "the agreement doesn't specify one" (the test document says so in section 11), the AI added a rule letting such "not specified" sentences past the relevance gate. Checked against off-topic questions, its first version let through "What is the Provider's registered office address?" ("office" matched "officer"), a sentence about a service ("the Provider does not provide…"), and "What time is it in Tokyo?" ("time" matched "arrival time"). Each was fixed (whole words, only verbs about what a text states, a shared word specific to that passage) and the cases are now in `npm run eval:large -w api`.
+
+  - A sixth, in the large-document work: the AI's first test (60, 150 and 300-page PDFs) passed 15/15 and it reported that retrieval held up on long documents. But each planted fact had a word found nowhere else in the document, so keyword search found it trivially. Asked whether that was enough, it built a realistic 120-page test (look-alike sections, a table split over a page break, reworded and "list all" questions), which showed list questions reaching only 1–6 of 8 sections; that led to the list handling described above. In the same work its own test expected a clause on page 97 while the app cited page 98; the app was right (the vendor table adds a page), which was checked against the PDF's page text before changing anything. And it first measured the sentence index by searching all 14 documents at once, not one document per conversation as the app does, which gave misleading numbers until it was rerun per document.
 
 ## Demo video
 
