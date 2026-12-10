@@ -2,12 +2,19 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { TextItem } from "pdfjs-dist/types/src/display/api.js";
+import { decodeDingbats } from "./dingbats.js";
 import { type Block, IngestError, type ParsedDocument } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+
+// pdfjs needs its bundled data for the 14 standard PDF fonts (Helvetica, ZapfDingbats, ...) to
+// measure text widths correctly and to know which font a fragment uses.
+const STANDARD_FONTS = `${dirname(createRequire(import.meta.url).resolve("pdfjs-dist/package.json"))}/standard_fonts/`;
 
 /**
  * PDF → blocks, keeping table structure.
@@ -30,6 +37,7 @@ interface Line {
 
 interface PageLines {
   page: number;
+  height: number;
   lines: Line[];
 }
 
@@ -41,6 +49,8 @@ export async function parsePdf(data: Buffer): Promise<ParsedDocument> {
     data: new Uint8Array(data),
     disableFontFace: true,
     useSystemFonts: false,
+    standardFontDataUrl: STANDARD_FONTS,
+    fontExtraProperties: true, // keeps each font's real name, so symbol fonts can be decoded
     verbosity: 0,
   });
   let doc;
@@ -61,7 +71,11 @@ export async function parsePdf(data: Buffer): Promise<ParsedDocument> {
       const page = await doc.getPage(p);
       const content = await page.getTextContent();
       const items = content.items.filter((i): i is TextItem => "str" in i && i.str.trim() !== "");
-      pages.push({ page: p, lines: toLines(items) });
+      const symbolFonts = await findSymbolFonts(page, items);
+      const decoded = items.map((i) =>
+        symbolFonts.has(i.fontName) ? { ...i, str: decodeDingbats(i.str) } : i,
+      );
+      pages.push({ page: p, height: page.getViewport({ scale: 1 }).height, lines: toLines(decoded) });
       page.cleanup();
     }
 
@@ -86,6 +100,26 @@ export async function parsePdf(data: Buffer): Promise<ParsedDocument> {
   } finally {
     await task.destroy();
   }
+}
+
+/**
+ * Names of the fragments' fonts that are ZapfDingbats. pdfjs only exposes a font's real name
+ * after the page's drawing operations have been parsed, so do that only if the page has a
+ * fragment that could be a symbol (short and not an ordinary word).
+ */
+async function findSymbolFonts(
+  page: Awaited<ReturnType<Awaited<ReturnType<typeof getDocument>["promise"]>["getPage"]>>,
+  items: TextItem[],
+): Promise<Set<string>> {
+  const candidates = new Set(items.filter((i) => i.str.trim().length <= 3).map((i) => i.fontName));
+  if (candidates.size === 0) return new Set();
+  await page.getOperatorList();
+  const symbol = new Set<string>();
+  for (const name of candidates) {
+    const font = page.commonObjs.has(name) ? (page.commonObjs.get(name) as { name?: string }) : null;
+    if (font?.name && /zapfdingbats|dingbats/i.test(font.name)) symbol.add(name);
+  }
+  return symbol;
 }
 
 function toLines(items: TextItem[]): Line[] {
@@ -144,28 +178,46 @@ function lineText(line: Line): string {
   return line.cells.join("  ");
 }
 
+/**
+ * Drops running headers and footers ("Company | Confidential ... Page 3") so they don't become
+ * part of a chunk. Left in, a footer at the bottom of page 1 opens the chunk that continues on
+ * page 2, and the citation wrongly says "pages 1-2".
+ *
+ * A line counts as a header/footer only if it is
+ *  - one of the first/last two lines of its page,
+ *  - inside the top or bottom margin band of the page, and
+ *  - repeated at the same position on at least half the pages (minimum 2),
+ * comparing text with digits normalised ("Page 3 of 40" ~ "Page 4 of 40"). Any number of cells
+ * is allowed (a footer often has a title on the left and the page number far right); the margin
+ * band is what keeps body table rows, which can look alike once digits are ignored, safe.
+ */
 function removeRunningHeadersAndFooters(pages: PageLines[]): void {
-  if (pages.length < 3) return;
-  // Candidates: the first/last two lines of a page that are single-cell (never table rows)
-  // and short. The key includes the line's vertical position, and digits are normalised so
-  // "Page 3 of 40" and "Page 4 of 40" count as the same line.
-  const key = (l: Line) =>
-    l.cells.length === 1 && lineText(l).length <= 120
-      ? `${Math.round(l.y / 4)}:${lineText(l).replace(/\d+/g, "#").toLowerCase()}`
-      : null;
+  if (pages.length < 2) return;
+  const MARGIN = 0.1; // top/bottom 10% of the page height
+  const inMargin = (l: Line, height: number) => l.y <= height * MARGIN || l.y >= height * (1 - MARGIN);
+  const key = (l: Line) => {
+    const text = lineText(l);
+    return text.length <= 160 ? `${Math.round(l.y / 4)}:${text.replace(/\d+/g, "#").toLowerCase()}` : null;
+  };
+  const isEdge = (pg: PageLines, i: number) => i < 2 || i >= pg.lines.length - 2;
+
   const counts = new Map<string, number>();
   for (const pg of pages) {
-    const edge = new Set([...pg.lines.slice(0, 2), ...pg.lines.slice(-2)].map(key));
-    for (const k of edge) if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
+    const seen = new Set<string>();
+    pg.lines.forEach((l, i) => {
+      const k = isEdge(pg, i) && inMargin(l, pg.height) ? key(l) : null;
+      if (k) seen.add(k);
+    });
+    for (const k of seen) counts.set(k, (counts.get(k) ?? 0) + 1);
   }
-  const threshold = Math.max(3, Math.ceil(pages.length * 0.5));
+  const threshold = Math.max(2, Math.ceil(pages.length * 0.5));
   const repeated = new Set([...counts].filter(([, n]) => n >= threshold).map(([k]) => k));
   if (repeated.size === 0) return;
   for (const pg of pages) {
-    const n = pg.lines.length;
     pg.lines = pg.lines.filter((l, i) => {
+      if (!isEdge(pg, i) || !inMargin(l, pg.height)) return true;
       const k = key(l);
-      return !((i < 2 || i >= n - 2) && k && repeated.has(k));
+      return !(k && repeated.has(k));
     });
   }
 }
@@ -218,6 +270,39 @@ function toBlocks({ page, lines }: PageLines, bodySize: number): Block[] {
           j++;
           continue;
         }
+        // Cell text that starts on the line *above* its row: a two-line cell whose neighbours are
+        // vertically centred, e.g. "A building-wide power or cooling failure affecting" above
+        // "P1 — Critical | business operations | 30 minutes | 4 hours". The partial line is closer
+        // to the row below than to the row above; prepend it to that row's cell in the same column.
+        const after = lines[j + 1];
+        if (
+          next.cells.length < columns.length &&
+          after &&
+          after.cells.length >= 2 &&
+          next.y - after.y <= next.fontSize * 1.6 &&
+          next.y - after.y < prevRow.y - next.y
+        ) {
+          const partial = placeInColumns(next, columns);
+          const row = after.cells.length < columns.length ? placeInColumns(after, columns) : null;
+          const target =
+            row ??
+            (after.cells.length === columns.length
+              ? { cells: [...after.cells], starts: [...after.cellStarts] }
+              : null);
+          if (partial && target) {
+            partial.cells.forEach((text, k) => {
+              if (text) target.cells[k] = `${text} ${target.cells[k] ?? ""}`.trim();
+            });
+            tableRows.push({
+              cells: target.cells,
+              starts: target.starts,
+              y: after.y,
+              fontSize: after.fontSize,
+            });
+            j += 2;
+            continue;
+          }
+        }
         // Wrapped cell: single-cell line closely below the previous row, aligned with a table column,
         // and followed by another multi-cell row (or aligned to a non-first column).
         if (
@@ -253,7 +338,7 @@ function toBlocks({ page, lines }: PageLines, bodySize: number): Block[] {
 
     const text = lineText(line);
     if (line.fontSize >= bodySize * 1.2 && text.length <= 120) {
-      blocks.push({ kind: "heading", page, lines: [text] });
+      blocks.push({ kind: "heading", page, lines: [text], size: line.fontSize });
       i++;
       continue;
     }

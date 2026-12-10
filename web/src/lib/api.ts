@@ -65,6 +65,8 @@ export interface Citation {
   pageStart: number | null;
   pageEnd: number | null;
   heading: string | null;
+  /** missing on answers saved before this field existed */
+  kind?: "text" | "table";
   quote: string;
   /** the document has a newer version (or was replaced) since this answer was given */
   outdated: boolean;
@@ -88,6 +90,7 @@ export interface Overview {
 
 export interface ConversationSummary {
   id: string;
+  documentId: string;
   title: string;
   updatedAt: string;
 }

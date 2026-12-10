@@ -52,6 +52,7 @@ interface ChunkRow {
   page_start: number | null;
   page_end: number | null;
   heading: string | null;
+  heading_path: string | null;
   kind: "text" | "table";
   content: string;
 }
@@ -77,7 +78,7 @@ export async function getOverview(userId: string, documentId: string): Promise<O
   if (cached) return withFlags(cached);
 
   const { rows } = await query<ChunkRow>(
-    `SELECT id, page_start, page_end, heading, kind, content FROM chunks
+    `SELECT id, page_start, page_end, heading, heading_path, kind, content FROM chunks
       WHERE version_id = $1 AND user_id = $2 ORDER BY chunk_index`,
     [doc.version_id, userId],
   );
@@ -92,9 +93,11 @@ export async function getOverview(userId: string, documentId: string): Promise<O
     pageStart: r.page_start,
     pageEnd: r.page_end,
     heading: r.heading,
+    headingPath: r.heading_path,
     kind: r.kind,
     content: r.content,
     similarity: null,
+    spanSimilarity: null,
     keywordHit: false,
   }));
 

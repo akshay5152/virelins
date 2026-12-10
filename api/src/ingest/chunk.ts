@@ -8,22 +8,37 @@ import type { Block, Chunk } from "./types.js";
  *   (overlap) so an answer that straddles a boundary is still found.
  * - Tables: never mixed with text. Split by rows, and the header row is repeated in every
  *   piece, so "the value in column X" stays meaningful in each chunk.
- * - Every chunk remembers the nearest heading above it and the pages it spans (for citations).
+ * - Every chunk remembers the nearest heading above it, the full path of headings
+ *   ("Chapter 2. Travel › 2.7 General guidance": long documents repeat subheadings, and the
+ *   path is what tells them apart), and the pages it spans (for citations).
  */
 
 const TARGET = 1100;
 const MAX = 1600;
 const OVERLAP = 200;
 
+/** Outermost levels are dropped beyond this; the nearest headings matter most. */
+const PATH_DEPTH = 3;
+
 export function chunkBlocks(blocks: Block[]): Chunk[] {
   const chunks: Chunk[] = [];
+  const levelOf = headingLevels(blocks);
   let heading: string | null = null;
+  let path: { level: number; text: string }[] = [];
+  const headingPath = () =>
+    path.length
+      ? path
+          .slice(-PATH_DEPTH)
+          .map((h) => h.text)
+          .join(" › ")
+      : null;
   let buf: string[] = [];
   let bufLen = 0;
   let pageStart: number | null = null;
   let pageEnd: number | null = null;
 
-  const push = (c: Omit<Chunk, "index">) => chunks.push({ ...c, index: chunks.length });
+  const push = (c: Omit<Chunk, "index" | "headingPath">) =>
+    chunks.push({ ...c, headingPath: headingPath(), index: chunks.length });
 
   const flush = (keepOverlap: boolean) => {
     if (!buf.length) return;
@@ -56,6 +71,10 @@ export function chunkBlocks(blocks: Block[]): Chunk[] {
     if (block.kind === "heading") {
       flush(false);
       heading = block.lines[0] ?? heading;
+      if (block.lines[0]) {
+        const level = levelOf(block);
+        path = [...path.filter((h) => h.level < level), { level, text: block.lines[0] }];
+      }
       previousTable = null;
       continue;
     }
@@ -83,6 +102,21 @@ export function chunkBlocks(blocks: Block[]): Chunk[] {
   }
   flush(false);
   return chunks;
+}
+
+/**
+ * Level of each heading: as given (Word, Markdown), or for PDFs by font size, the largest size
+ * being level 1. Sizes within half a point count as the same level.
+ */
+function headingLevels(blocks: Block[]): (block: Block) => number {
+  const sizes = [
+    ...new Set(
+      blocks
+        .filter((b) => b.kind === "heading" && b.level === undefined && b.size)
+        .map((b) => Math.round(b.size! * 2)),
+    ),
+  ].sort((a, b) => b - a);
+  return (block) => block.level ?? (block.size ? sizes.indexOf(Math.round(block.size * 2)) + 1 : 1);
 }
 
 function columnCount(row: string): number {
@@ -140,4 +174,20 @@ function lastSentences(text: string, maxLen: number): string {
     tail = next;
   }
   return tail.trim();
+}
+
+/**
+ * Short spans of a chunk for the sentence-level index: two sentences of text at a time, or a
+ * table's header plus one row. A chunk of two sentences or fewer gets none: it is short already.
+ */
+export function spansOf(chunk: Chunk): string[] {
+  if (chunk.kind === "table") {
+    const [header, ...rows] = chunk.content.split("\n");
+    return rows.length > 1 ? rows.map((row) => `${header}\n${row}`) : [];
+  }
+  const sentences = (chunk.content.match(SENTENCE) ?? []).map((s) => s.trim()).filter(Boolean);
+  if (sentences.length <= 2) return [];
+  const spans: string[] = [];
+  for (let i = 0; i < sentences.length; i += 2) spans.push(sentences.slice(i, i + 2).join(" "));
+  return spans;
 }

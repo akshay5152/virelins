@@ -1,85 +1,82 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Answer } from "@/components/Answer";
 import { OverviewCard } from "@/components/OverviewCard";
 import { api, ApiError, type ChatMessage, type ConversationSummary, type DocumentSummary } from "@/lib/api";
 
 interface Props {
-  documents: DocumentSummary[];
-  overviewDocId: string | null;
+  /** the document this panel is about; the parent remounts the panel when it changes */
+  document: DocumentSummary;
+  /** the open conversation, or null for a new one; chosen in the documents list */
+  conversationId: string | null;
+  /** a conversation was started (with its summary) or deleted (null) */
+  onConversationChange: (id: string | null, created?: ConversationSummary) => void;
+  overviewOpen: boolean;
+  onOpenOverview: () => void;
   onCloseOverview: () => void;
 }
 
-export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) {
-  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [conversationId, setConversationId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+/** One conversation about one document. Every question is answered from that document only. */
+export function ChatPanel({
+  document: doc,
+  conversationId,
+  onConversationChange,
+  overviewOpen,
+  onOpenOverview,
+  onCloseOverview,
+}: Props) {
+  // Messages are stored with the conversation they belong to, so switching conversations never
+  // shows another conversation's messages, even for the moment before the new ones load.
+  const [thread, setThread] = useState<{ id: string | null; messages: ChatMessage[] }>({
+    id: null,
+    messages: [],
+  });
   const [input, setInput] = useState("");
   const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<{ text: string; question: string } | null>(null);
-  const [selectedScope, setScope] = useState<string>("all");
+  const [error, setError] = useState<{
+    conversationId: string | null;
+    text: string;
+    question: string;
+  } | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
 
-  const ready = documents.filter((d) => d.current);
-  // If the selected document was deleted, fall back to searching everything.
-  const scope = selectedScope !== "all" && ready.some((d) => d.id === selectedScope) ? selectedScope : "all";
-  const overviewDoc = documents.find((d) => d.id === overviewDocId && d.current) ?? null;
-  const docsKey = documents.map((d) => `${d.id}:${d.current?.id ?? ""}`).join(",");
+  const ready = doc.current !== null;
+  const versionKey = doc.current?.id ?? "";
+  const messages = thread.id === conversationId ? thread.messages : [];
+  const loading = conversationId !== null && thread.id !== conversationId;
+  const shownError = error && error.conversationId === conversationId ? error : null;
 
-  const loadConversations = useCallback(async () => {
-    const { conversations } = await api<{ conversations: ConversationSummary[] }>("/conversations");
-    setConversations(conversations);
-  }, []);
-
-  const openConversation = useCallback(async (id: string | null) => {
-    setError(null);
-    setConversationId(id);
-    if (!id) {
-      setMessages([]);
-      return;
-    }
-    try {
-      const { messages } = await api<{ messages: ChatMessage[] }>(`/conversations/${id}`);
-      setMessages(messages);
-    } catch {
-      setConversationId(null);
-      setMessages([]);
-    }
-  }, []);
-
+  // The question box grows with its content, up to about six lines.
   useEffect(() => {
-    let cancelled = false;
-    api<{ conversations: ConversationSummary[] }>("/conversations")
-      .then(({ conversations }) => !cancelled && setConversations(conversations))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    const el = box.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [input]);
 
-  // When documents change (new version, deletion), refresh the open conversation so
-  // "outdated" and "erased" states are shown immediately.
+  // Load the open conversation, and reload it when a new version of the document becomes
+  // current so its earlier answers show as outdated straight away.
   useEffect(() => {
     if (!conversationId) return;
     let cancelled = false;
     api<{ messages: ChatMessage[] }>(`/conversations/${conversationId}`)
-      .then(({ messages }) => !cancelled && setMessages(messages))
+      .then(({ messages }) => !cancelled && setThread({ id: conversationId, messages }))
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-    // Only re-run when the documents change, not when a conversation is opened (openConversation loads it).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docsKey]);
+  }, [conversationId, versionKey]);
 
+  // Scroll to the newest message when one arrives or another conversation opens.
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, pending]);
+  }, [messages.length, conversationId, pending]);
 
   async function ask(question: string) {
     const q = question.trim();
-    if (!q || pending) return;
+    if (!q || pending || !ready) return;
     setError(null);
     setPending(q);
     setInput("");
@@ -93,16 +90,31 @@ export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) 
         body: JSON.stringify({
           question: q,
           conversationId: conversationId ?? undefined,
-          documentIds: scope === "all" ? undefined : [scope],
+          documentId: doc.id,
         }),
       });
-      setMessages((m) => [...m, res.userMessage, res.assistantMessage]);
-      if (res.conversationId !== conversationId) {
-        setConversationId(res.conversationId);
-      }
-      void loadConversations().catch(() => {});
+      setThread((t) => ({
+        id: res.conversationId,
+        messages: [...(t.id === res.conversationId ? t.messages : []), res.userMessage, res.assistantMessage],
+      }));
+      const started = res.conversationId !== conversationId;
+      onConversationChange(
+        res.conversationId,
+        started
+          ? {
+              id: res.conversationId,
+              documentId: doc.id,
+              title: q.length > 60 ? `${q.slice(0, 57)}…` : q,
+              updatedAt: new Date().toISOString(),
+            }
+          : undefined,
+      );
     } catch (err) {
-      setError({ text: err instanceof ApiError ? err.message : "Something went wrong.", question: q });
+      setError({
+        conversationId,
+        text: err instanceof ApiError ? err.message : "Something went wrong.",
+        question: q,
+      });
       setInput(q);
     } finally {
       setPending(null);
@@ -112,61 +124,74 @@ export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) 
   async function deleteConversation() {
     if (!conversationId) return;
     await api(`/conversations/${conversationId}`, { method: "DELETE" }).catch(() => {});
-    await openConversation(null);
-    await loadConversations().catch(() => {});
+    onConversationChange(null);
   }
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center gap-2 border-b border-stone-200 bg-white px-4 py-2 text-sm">
-        <select
-          value={conversationId ?? ""}
-          onChange={(e) => void openConversation(e.target.value || null)}
-          className="max-w-xs truncate rounded-md border border-stone-300 bg-white px-2 py-1"
-          aria-label="Conversation"
-        >
-          <option value="">New conversation</option>
-          {conversations.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.title}
-            </option>
-          ))}
-        </select>
-        {conversationId && (
-          <>
+      <div className="flex items-center justify-between gap-3 border-b border-rule bg-white px-4 py-2.5">
+        <div className="min-w-0">
+          <h2 className="truncate font-medium" title={doc.name}>
+            {doc.name}
+          </h2>
+          <p className="truncate text-xs text-slate">
+            {ready
+              ? `Answers come only from version ${doc.current!.version} of this document`
+              : "Still reading this document"}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1 text-sm">
+          {ready && !overviewOpen && (
             <button
-              onClick={() => void openConversation(null)}
-              className="rounded-md px-2 py-1 hover:bg-stone-100"
+              onClick={onOpenOverview}
+              className="rounded-md px-2.5 py-1.5 font-medium text-cobalt hover:bg-paper"
             >
-              New
+              Overview
             </button>
+          )}
+          {conversationId && (
             <button
               onClick={() => void deleteConversation()}
-              className="rounded-md px-2 py-1 text-red-600 hover:bg-red-50"
+              className="rounded-md px-2.5 py-1.5 text-slate hover:bg-danger-bg hover:text-danger"
             >
-              Delete conversation
+              <span className="sm:hidden">Delete</span>
+              <span className="hidden sm:inline">Delete conversation</span>
             </button>
-          </>
-        )}
+          )}
+        </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-6">
-        <div className="mx-auto max-w-3xl space-y-6">
-          {overviewDoc && (
-            <OverviewCard key={overviewDoc.current?.id} doc={overviewDoc} onClose={onCloseOverview} />
+      <div className="flex-1 overflow-y-auto px-4 py-6" aria-live="polite">
+        <div className="mx-auto max-w-3xl space-y-7">
+          {overviewOpen && ready && (
+            <OverviewCard key={doc.current!.id} doc={doc} onClose={onCloseOverview} />
           )}
 
-          {messages.length === 0 && !pending && !overviewDoc && (
-            <div className="py-16 text-center text-stone-500">
-              {ready.length === 0 ? (
-                <p>Upload a document on the left, then ask questions about it here.</p>
+          {loading && <p className="text-sm text-slate">Loading the conversation</p>}
+
+          {!conversationId && messages.length === 0 && !pending && !overviewOpen && (
+            <div className="mx-auto max-w-xl py-10">
+              {ready ? (
+                <>
+                  <p className="text-xl font-medium">Ask about this document</p>
+                  <p className="mt-2 text-slate">
+                    Ask in plain language and follow up as you go. Answers come only from {doc.name}, with the
+                    page and passage behind each claim. If it doesn&apos;t say, you&apos;ll be told rather
+                    than given a guess.
+                  </p>
+                  <p className="mt-6 text-sm font-medium">Not sure what&apos;s in it?</p>
+                  <button
+                    onClick={onOpenOverview}
+                    className="mt-2 rounded-full border border-rule bg-white px-3 py-1.5 text-sm hover:border-ink/40"
+                  >
+                    Get an overview first
+                  </button>
+                </>
               ) : (
                 <>
-                  <p className="text-lg font-medium text-stone-700">Ask anything about your documents</p>
-                  <p className="mt-1 text-sm">
-                    Answers come only from your documents, with the exact source for each claim. If the answer
-                    isn't in them, you'll be told.
-                  </p>
+                  <p className="text-xl font-medium">Reading the document</p>
+                  <p className="mt-2 text-slate">You can ask questions as soon as it&apos;s ready.</p>
+                  <div className="working mt-4 max-w-xs" />
                 </>
               )}
             </div>
@@ -175,12 +200,12 @@ export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) 
           {messages.map((m) =>
             m.role === "user" ? (
               <div key={m.id} className="flex justify-end">
-                <p className="max-w-[80%] rounded-2xl rounded-br-sm bg-stone-900 px-4 py-2 whitespace-pre-wrap text-white">
+                <p className="max-w-[85%] rounded-2xl rounded-br-md bg-ink px-4 py-2.5 whitespace-pre-wrap text-white">
                   {m.content}
                 </p>
               </div>
             ) : (
-              <div key={m.id} className="max-w-[90%]">
+              <div key={m.id} className="max-w-[95%]">
                 <Answer message={m} />
               </div>
             ),
@@ -189,18 +214,21 @@ export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) 
           {pending && (
             <>
               <div className="flex justify-end">
-                <p className="max-w-[80%] rounded-2xl rounded-br-sm bg-stone-900 px-4 py-2 whitespace-pre-wrap text-white">
+                <p className="max-w-[85%] rounded-2xl rounded-br-md bg-ink px-4 py-2.5 whitespace-pre-wrap text-white">
                   {pending}
                 </p>
               </div>
-              <p className="animate-pulse text-sm text-stone-500">Searching your documents…</p>
+              <div className="max-w-xs">
+                <p className="text-sm text-slate">Searching the document</p>
+                <div className="working mt-2" />
+              </div>
             </>
           )}
 
-          {error && (
-            <div role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
-              {error.text}{" "}
-              <button onClick={() => void ask(error.question)} className="ml-1 font-medium underline">
+          {shownError && (
+            <div role="alert" className="rounded-lg bg-danger-bg px-4 py-3 text-sm text-danger">
+              {shownError.text}{" "}
+              <button onClick={() => void ask(shownError.question)} className="ml-1 font-medium underline">
                 Try again
               </button>
             </div>
@@ -214,27 +242,16 @@ export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) 
           e.preventDefault();
           void ask(input);
         }}
-        className="border-t border-stone-200 bg-white p-3"
+        className="border-t border-rule bg-white px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
       >
         <div className="mx-auto max-w-3xl">
-          <div className="mb-2 flex items-center gap-2 text-xs text-stone-500">
-            <label htmlFor="scope">Search in</label>
-            <select
-              id="scope"
-              value={scope}
-              onChange={(e) => setScope(e.target.value)}
-              className="max-w-xs truncate rounded border border-stone-300 bg-white px-1.5 py-0.5"
-            >
-              <option value="all">All documents ({ready.length})</option>
-              {ready.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex gap-2">
+          <div className="flex items-end gap-2 rounded-xl border border-rule bg-white p-1.5 focus-within:border-ink/50 focus-within:ring-2 focus-within:ring-cobalt/20">
+            <label htmlFor="question" className="sr-only">
+              Your question about {doc.name}
+            </label>
             <textarea
+              id="question"
+              ref={box}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
@@ -243,22 +260,46 @@ export function ChatPanel({ documents, overviewDocId, onCloseOverview }: Props) 
                   void ask(input);
                 }
               }}
-              rows={2}
+              rows={1}
               maxLength={2000}
-              disabled={ready.length === 0}
-              placeholder={ready.length === 0 ? "Upload a document first" : "Ask a question… (Enter to send)"}
-              className="flex-1 resize-none rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-stone-900 focus:ring-1 focus:ring-stone-900 disabled:bg-stone-100"
+              disabled={!ready}
+              placeholder={ready ? "Ask about this document" : "Still reading this document"}
+              className="max-h-[168px] min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 outline-none placeholder:text-slate/80 disabled:cursor-not-allowed"
             />
             <button
               type="submit"
-              disabled={!input.trim() || !!pending || ready.length === 0}
-              className="rounded-lg bg-stone-900 px-4 font-medium text-white hover:bg-stone-700 disabled:opacity-50"
+              disabled={!input.trim() || !!pending || !ready}
+              className="h-10 rounded-lg bg-ink px-4 font-medium text-white hover:bg-ink-soft disabled:bg-rule disabled:text-slate"
             >
               Ask
             </button>
           </div>
+          <p className="mt-2 hidden text-right text-xs text-slate sm:block">
+            Enter to send, Shift+Enter for a new line
+          </p>
         </div>
       </form>
+    </div>
+  );
+}
+
+/** Shown when there is no document yet. */
+export function NoDocuments({ onAddDocuments }: { onAddDocuments: () => void }) {
+  return (
+    <div className="flex h-full items-center justify-center px-4">
+      <div className="max-w-md text-center">
+        <p className="text-xl font-medium">Start with a document</p>
+        <p className="mt-2 text-slate">
+          Add a contract, policy or report. Each document has its own conversations, and every answer shows
+          the page it came from.
+        </p>
+        <button
+          onClick={onAddDocuments}
+          className="mt-5 rounded-lg bg-ink px-4 py-2 font-medium text-white hover:bg-ink-soft"
+        >
+          Add documents
+        </button>
+      </div>
     </div>
   );
 }

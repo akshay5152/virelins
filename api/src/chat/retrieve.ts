@@ -1,7 +1,7 @@
 import { config } from "../config.js";
 import { query, withTransaction } from "../db.js";
 import { embedQuery, toVectorLiteral } from "../ingest/embeddings.js";
-import { bestRerankScore } from "./rerank.js";
+import { bestRerankScore, rerankScores } from "./rerank.js";
 
 /**
  * Hybrid retrieval over the user's own, current-version chunks.
@@ -9,6 +9,10 @@ import { bestRerankScore } from "./rerank.js";
  * Vector search finds passages that mean the same thing; keyword search catches exact terms
  * that embeddings blur (codes, names, numbers like "E1067" or "Section 4.2"). The two ranked
  * lists are merged with Reciprocal Rank Fusion, which needs no score calibration.
+ *
+ * Search small, answer big: besides whole chunks (~1,100 characters), short spans of each chunk
+ * (two sentences, or a table header plus one row) are searched too. A key sentence buried in
+ * routine text matches far better on its own; the model still gets the whole chunk.
  *
  * Privacy and versioning are enforced in the SQL itself, not in application code:
  *   c.user_id = $user                      -> only this user's chunks
@@ -25,10 +29,23 @@ export interface RetrievedChunk {
   pageStart: number | null;
   pageEnd: number | null;
   heading: string | null;
+  /** Headings above the passage, outermost first. */
+  headingPath: string | null;
   kind: "text" | "table";
   content: string;
   similarity: number | null; // cosine similarity, if found by vector search
+  /** Best similarity of one of its spans (two sentences or one table row), if any. */
+  spanSimilarity: number | null;
   keywordHit: boolean;
+}
+
+/** Why the relevance gate decided what it did (for debug logging). */
+export interface GateDecision {
+  relevant: boolean;
+  reason: "exact keyword match" | "similarity" | "reranker" | "fallback cutoff" | "below threshold";
+  bestSimilarity: number;
+  bestSpanSimilarity: number;
+  rerankScore: number | null;
 }
 
 /**
@@ -71,12 +88,22 @@ interface Row {
   page_start: number | null;
   page_end: number | null;
   heading: string | null;
+  heading_path: string | null;
   kind: "text" | "table";
   content: string;
   similarity?: number;
+  /** Span queries: the chunk's best-matching span. */
+  span?: string;
 }
 
 const CANDIDATES = 20;
+/** "List all...", "every department", "each city": the answer is spread over many passages. */
+const LIST_LIMIT = 16;
+const LIST_POOL = 40;
+
+export function isListQuestion(question: string): boolean {
+  return /\b(list|lists|every|each|all)\b/i.test(question);
+}
 
 let iterativeScan: Promise<boolean> | null = null;
 /** hnsw.iterative_scan exists from pgvector 0.8; setting it on older versions is an error. */
@@ -92,12 +119,17 @@ function supportsIterativeScan(): Promise<boolean> {
   return iterativeScan;
 }
 const RRF_K = 60;
+/**
+ * Span similarity from which the reranker is asked (spans are short, so their similarities run
+ * higher than whole chunks'; calibrated separately, see README).
+ */
+const SPAN_RERANK_FROM = 0.6;
 /** Cutoff used when the reranker can't run (calibrated on similarity alone, before the reranker). */
 const FALLBACK_MIN_SCORE = 0.58;
 
 const SELECT = `
   SELECT c.id, c.document_id, d.name AS document_name, c.version_id, v.version,
-         c.page_start, c.page_end, c.heading, c.kind, c.content`;
+         c.page_start, c.page_end, c.heading, c.heading_path, c.kind, c.content`;
 const FROM = `
     FROM chunks c
     JOIN documents d ON d.id = c.document_id AND d.current_version_id = c.version_id
@@ -112,15 +144,17 @@ export async function retrieve(opts: {
   previousQuestion?: string;
   documentIds?: string[];
   limit?: number;
-}): Promise<{ chunks: RetrievedChunk[]; relevant: boolean }> {
-  const limit = opts.limit ?? 8;
+}): Promise<{ chunks: RetrievedChunk[]; relevant: boolean; gate: GateDecision }> {
+  const listQuestion = isListQuestion(opts.question);
+  const limit = opts.limit ?? (listQuestion ? LIST_LIMIT : 8);
+  const candidates = listQuestion ? LIST_POOL : CANDIDATES;
   const docFilter = opts.documentIds?.length ? opts.documentIds : null;
 
   const queries = [opts.question];
   if (opts.previousQuestion) queries.push(`${opts.previousQuestion}\n${opts.question}`);
   const vectors = await Promise.all(queries.map(embedQuery));
 
-  const { vectorLists, keywordList } = await withTransaction(async (client) => {
+  const { vectorLists, spanLists, keywordList } = await withTransaction(async (client) => {
     // With a WHERE filter, HNSW can return fewer rows than asked for (it filters after
     // searching). pgvector >= 0.8 can keep scanning until enough rows pass the user filter.
     if (await supportsIterativeScan()) {
@@ -134,10 +168,31 @@ export async function retrieve(opts: {
         `${SELECT}, 1 - (c.embedding <=> $2::vector) AS similarity
          ${FROM}
          ORDER BY c.embedding <=> $2::vector
-         LIMIT ${CANDIDATES}`,
+         LIMIT ${candidates}`,
         [opts.userId, toVectorLiteral(vec), docFilter],
       );
       vectorLists.push(rows);
+    }
+
+    // Spans: best-matching span per chunk, as a ranked list of their chunks.
+    const spanLists: Row[][] = [];
+    for (const vec of vectors) {
+      const { rows } = await client.query<Row>(
+        `WITH hits AS (
+           SELECT s.chunk_id, s.content AS span, 1 - (s.embedding <=> $2::vector) AS similarity
+             FROM chunk_spans s JOIN documents d ON d.current_version_id = s.version_id
+            WHERE s.user_id = $1 AND d.user_id = $1
+              AND ($3::uuid[] IS NULL OR d.id = ANY($3::uuid[]))
+            ORDER BY s.embedding <=> $2::vector
+            LIMIT ${candidates * 3}
+         )
+         ${SELECT}, h.similarity, h.span
+         ${FROM.replace("FROM chunks c", "FROM (SELECT DISTINCT ON (chunk_id) chunk_id, similarity, span FROM hits ORDER BY chunk_id, similarity DESC) h JOIN chunks c ON c.id = h.chunk_id")}
+         ORDER BY h.similarity DESC
+         LIMIT ${candidates}`,
+        [opts.userId, toVectorLiteral(vec), docFilter],
+      );
+      spanLists.push(rows);
     }
 
     // Keyword search ranked by how rare the matched words are in this user's documents (IDF).
@@ -165,10 +220,10 @@ export async function retrieve(opts: {
        ${FROM.replace("FROM chunks c", "FROM scored, chunks c")}
          AND c.id = scored.id
        ORDER BY scored.score DESC
-       LIMIT ${CANDIDATES}`,
+       LIMIT ${candidates}`,
       [opts.userId, opts.question, docFilter],
     );
-    return { vectorLists, keywordList };
+    return { vectorLists, spanLists, keywordList };
   });
 
   // Codes, ids and numbers in the question ("E1067", "Q3", "4.2", "2026") are strong signals.
@@ -179,16 +234,28 @@ export async function retrieve(opts: {
   const names = namesIn(opts.question);
 
   // Reciprocal Rank Fusion
-  const fused = new Map<
-    string,
-    { row: Row; score: number; similarity: number | null; match: "exact" | "name" | null }
-  >();
-  const add = (rows: Row[], source: "vector" | "keyword") => {
+  const fused = new Map<string, Fused>();
+  const add = (rows: Row[], source: "vector" | "span" | "keyword") => {
     rows.forEach((row, rank) => {
-      const entry = fused.get(row.id) ?? { row, score: 0, similarity: null, match: null };
+      const entry = fused.get(row.id) ?? {
+        row,
+        score: 0,
+        similarity: null,
+        spanSimilarity: null,
+        bestSpan: null,
+        match: null,
+      };
       entry.score += 1 / (RRF_K + rank + 1);
       if (source === "vector" && row.similarity !== undefined) {
         entry.similarity = Math.max(entry.similarity ?? -1, Number(row.similarity));
+      }
+      if (
+        source === "span" &&
+        row.similarity !== undefined &&
+        Number(row.similarity) > (entry.spanSimilarity ?? -1)
+      ) {
+        entry.spanSimilarity = Number(row.similarity);
+        entry.bestSpan = row.span ?? null;
       }
       if (source === "keyword") {
         const match = keywordMatch(row, codes, names);
@@ -198,6 +265,7 @@ export async function retrieve(opts: {
     });
   };
   vectorLists.forEach((rows) => add(rows, "vector"));
+  spanLists.forEach((rows) => add(rows, "span"));
   add(keywordList, "keyword");
 
   // A strong keyword hit (every question word, or an exact code/name) earns a guaranteed place:
@@ -205,24 +273,27 @@ export async function retrieve(opts: {
   // are mediocre in both lists (seen with "What still needs legal review?" against a long report).
   for (const entry of fused.values()) if (entry.match) entry.score += 1 / (RRF_K + 1);
 
-  const chunks = [...fused.values()]
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
-    .map(({ row, similarity, match }) => ({
-      id: row.id,
-      documentId: row.document_id,
-      documentName: row.document_name,
-      versionId: row.version_id,
-      version: row.version,
-      pageStart: row.page_start,
-      pageEnd: row.page_end,
-      heading: row.heading,
-      kind: row.kind,
-      content: row.content,
-      similarity,
-      keywordHit: match !== null,
-      match,
-    }));
+  let ranked = [...fused.values()].sort((a, b) => b.score - a.score);
+  if (listQuestion) ranked = await coverList(opts.question, ranked, { userId: opts.userId, docFilter });
+
+  const chunks = ranked.slice(0, limit).map(({ row, similarity, spanSimilarity, bestSpan, match }) => ({
+    id: row.id,
+    documentId: row.document_id,
+    documentName: row.document_name,
+    versionId: row.version_id,
+    version: row.version,
+    pageStart: row.page_start,
+    pageEnd: row.page_end,
+    heading: row.heading,
+    headingPath: row.heading_path,
+    kind: row.kind,
+    content: row.content,
+    similarity,
+    spanSimilarity,
+    keywordHit: match !== null,
+    match,
+    bestSpan,
+  }));
 
   // Relevance gate: if nothing is relevant, don't ask the model at all. It can't answer from
   // irrelevant text, and it might be tempted to guess.
@@ -232,17 +303,122 @@ export async function retrieve(opts: {
   //    can't run);
   //  - otherwise: no.
   const bestSimilarity = Math.max(-1, ...chunks.map((c) => c.similarity ?? -1));
+  const bestSpanSimilarity = Math.max(-1, ...chunks.map((c) => c.spanSimilarity ?? -1));
   const exact = chunks.some((c) => c.match === "exact");
   const nameOnly = chunks.some((c) => c.match === "name");
   let relevant = exact || bestSimilarity >= config.retrievalMinScore;
-  if (!relevant && (nameOnly || bestSimilarity >= config.rerankFromScore)) {
-    const score = await bestRerankScore(
-      opts.question,
-      chunks.map((c) => (c.heading ? `${c.heading}\n${c.content}` : c.content)),
-    );
+  let reason: GateDecision["reason"] = exact
+    ? "exact keyword match"
+    : relevant
+      ? "similarity"
+      : "below threshold";
+  let rerankScore: number | null = null;
+  if (
+    !relevant &&
+    (nameOnly || bestSimilarity >= config.rerankFromScore || bestSpanSimilarity >= SPAN_RERANK_FROM)
+  ) {
+    // The cross-encoder reads each passage, and also each passage's best span on its own:
+    // a key sentence in a long passage is diluted for it just as for the embedding.
+    rerankScore = await bestRerankScore(opts.question, [
+      ...chunks.map((c) => sectionText(c.headingPath ?? c.heading, c.content)),
+      ...chunks.flatMap((c) => (c.bestSpan ? [sectionText(c.headingPath ?? c.heading, c.bestSpan)] : [])),
+    ]);
     // Without the reranker, fall back to the cutoff calibrated for similarity alone.
     relevant =
-      score === null ? nameOnly || bestSimilarity >= FALLBACK_MIN_SCORE : score >= config.rerankMinScore;
+      rerankScore === null
+        ? nameOnly || bestSimilarity >= FALLBACK_MIN_SCORE
+        : rerankScore >= config.rerankMinScore;
+    reason = rerankScore === null ? "fallback cutoff" : "reranker";
   }
-  return { chunks: chunks.map(({ match: _match, ...chunk }) => chunk), relevant };
+  return {
+    chunks: chunks.map(({ match: _match, bestSpan: _span, ...chunk }) => chunk),
+    relevant,
+    gate: { relevant, reason, bestSimilarity, bestSpanSimilarity, rerankScore },
+  };
+}
+
+type Fused = {
+  row: Row;
+  score: number;
+  similarity: number | null;
+  spanSimilarity: number | null;
+  /** The chunk's best-matching span, if span search found it. */
+  bestSpan: string | null;
+  match: "exact" | "name" | null;
+};
+
+function sectionText(section: string | null, content: string): string {
+  return section ? `${section}\n${content}` : content;
+}
+
+/** "Section 14. Engineering spending rules" -> "spending rules": what sibling sections share. */
+function headingFamily(heading: string | null): string | null {
+  if (!heading) return null;
+  const words = heading
+    .replace(/^\s*(section|part|chapter|clause|annex|appendix)?\s*[\d.]+[.):]?\s*/i, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return words.length >= 3 ? words.slice(-2).join(" ") : null;
+}
+
+/**
+ * A list question needs coverage, not one best passage: "every department's approval limit" is
+ * spread over eight sections, and with only the top 8 passages some are silently missed
+ * (measured: 1-6 of 8 found). So: take a wider pool, add the sibling sections of the best
+ * matches (same heading family, e.g. "... spending rules"), and let the cross-encoder, which
+ * reads question and passage together, order them. Without the reranker, fusion order stays.
+ */
+async function coverList(
+  question: string,
+  ranked: Fused[],
+  scope: { userId: string; docFilter: string[] | null },
+): Promise<Fused[]> {
+  const pool = ranked.slice(0, LIST_POOL);
+  const text = (r: Row) => sectionText(r.heading_path ?? r.heading, r.content);
+  // Cross-encoder scores when it can run; otherwise the fusion order stands in for them.
+  const reranked = await rerankScores(
+    question,
+    pool.map((e) => text(e.row)),
+  );
+  const scored = pool.map((entry, i) => ({ entry, score: reranked ? reranked[i]! : -i }));
+
+  // Heading families of the strongest matches, e.g. "spending rules".
+  const families = new Map<string, string>(); // family -> version id
+  for (const { entry, score } of [...scored].sort((a, b) => b.score - a.score).slice(0, reranked ? 5 : 3)) {
+    const family = headingFamily(entry.row.heading);
+    if (family && (!reranked || score >= config.rerankMinScore)) families.set(family, entry.row.version_id);
+  }
+  const have = new Set(pool.map((e) => e.row.id));
+  for (const [family, versionId] of families) {
+    const { rows } = await query<Row>(
+      `${SELECT} ${FROM} AND c.version_id = $2 AND lower(c.heading) LIKE '%' || $4
+       ORDER BY c.chunk_index LIMIT 31`,
+      [scope.userId, versionId, scope.docFilter, family],
+    );
+    // 2-30 members is a series of sections; more is a generic heading ("... procedures").
+    const siblings = rows.filter((r) => !have.has(r.id) && headingFamily(r.heading) === family);
+    if (rows.length > 30 || siblings.length === 0) continue;
+    const siblingScores = reranked ? await rerankScores(question, siblings.map(text)) : null;
+    siblings.forEach((row, i) => {
+      have.add(row.id);
+      scored.push({
+        entry: { row, score: 0, similarity: null, spanSimilarity: null, bestSpan: null, match: null },
+        score: siblingScores ? siblingScores[i]! : -LIST_POOL - i,
+      });
+    });
+  }
+
+  // A series is listed together: each member ranks with its family's best score (own score
+  // breaks ties), so "Legal spending rules" isn't dropped below filler that merely says
+  // "department head" a lot.
+  const best = new Map<string, number>();
+  for (const { entry, score } of scored) {
+    const family = headingFamily(entry.row.heading);
+    if (family && families.has(family)) best.set(family, Math.max(best.get(family) ?? -Infinity, score));
+  }
+  const rank = (e: Fused, own: number) => best.get(headingFamily(e.row.heading) ?? "") ?? own;
+  return scored
+    .sort((a, b) => rank(b.entry, b.score) - rank(a.entry, a.score) || b.score - a.score)
+    .map((s) => s.entry);
 }

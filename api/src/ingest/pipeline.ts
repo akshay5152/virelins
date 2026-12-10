@@ -1,6 +1,6 @@
 import type pg from "pg";
 import { query, withTransaction } from "../db.js";
-import { chunkBlocks } from "./chunk.js";
+import { chunkBlocks, spansOf } from "./chunk.js";
 import { embedPassages, toVectorLiteral } from "./embeddings.js";
 import { type FileKind, parseFile } from "./parse.js";
 import { type Chunk, IngestError } from "./types.js";
@@ -50,12 +50,22 @@ async function processVersion(job: IngestJob): Promise<void> {
     // The document name and section heading are embedded with the chunk so a question like
     // "what does the leave policy say about..." can match on them.
     const vectors = await embedPassages(
-      chunks.map((c) => [job.documentName, c.heading, c.content].filter(Boolean).join("\n")),
+      chunks.map((c) => [job.documentName, c.headingPath ?? c.heading, c.content].filter(Boolean).join("\n")),
+    );
+    // Sentence-level index ("search small, answer big"): each span is embedded on its own,
+    // with its heading path, and points back to its chunk.
+    const spans = chunks.flatMap((c) => spansOf(c).map((content) => ({ chunk: c.index, content })));
+    const spanVectors = await embedPassages(
+      spans.map((s) => [chunks[s.chunk]!.headingPath, s.content].filter(Boolean).join("\n")),
     );
 
-    await withTransaction((client) => publishVersion(client, job, chunks, vectors, parsed.pageCount));
+    await withTransaction((client) =>
+      publishVersion(client, job, chunks, vectors, { spans, vectors: spanVectors }, parsed.pageCount),
+    );
     // Log counts and timings only, never document content.
-    console.log(`[ingest] version ${job.versionId}: ${chunks.length} chunks in ${Date.now() - started}ms`);
+    console.log(
+      `[ingest] version ${job.versionId}: ${chunks.length} chunks, ${spans.length} spans in ${Date.now() - started}ms`,
+    );
   } catch (err) {
     const message =
       err instanceof IngestError ? err.message : "Processing failed. Please try uploading the file again.";
@@ -77,6 +87,7 @@ async function publishVersion(
   job: IngestJob,
   chunks: Chunk[],
   vectors: number[][],
+  spanIndex: { spans: { chunk: number; content: string }[]; vectors: number[][] },
   pageCount: number | null,
 ): Promise<void> {
   // Lock the document so a concurrent delete or upload can't interleave with us.
@@ -99,6 +110,7 @@ async function publishVersion(
     return;
   }
 
+  const chunkIds = new Map<number, string>(); // chunk index -> id
   for (let i = 0; i < chunks.length; i += 100) {
     const batch = chunks.slice(i, i + 100);
     const params: unknown[] = [];
@@ -112,16 +124,39 @@ async function publishVersion(
         c.pageEnd,
         c.kind,
         c.heading,
+        c.headingPath,
         c.content,
         toVectorLiteral(vectors[i + j]!),
       );
-      const b = j * 10;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10}::vector)`;
+      const b = j * 11;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11}::vector)`;
+    });
+    const inserted = await client.query<{ id: string; chunk_index: number }>(
+      `INSERT INTO chunks (user_id, document_id, version_id, chunk_index, page_start, page_end,
+                           kind, heading, heading_path, content, embedding)
+       VALUES ${rows.join(",")}
+       RETURNING id, chunk_index`,
+      params,
+    );
+    for (const r of inserted.rows) chunkIds.set(r.chunk_index, r.id);
+  }
+
+  for (let i = 0; i < spanIndex.spans.length; i += 200) {
+    const batch = spanIndex.spans.slice(i, i + 200);
+    const params: unknown[] = [];
+    const rows = batch.map((s, j) => {
+      params.push(
+        chunkIds.get(s.chunk),
+        job.userId,
+        job.versionId,
+        s.content,
+        toVectorLiteral(spanIndex.vectors[i + j]!),
+      );
+      const b = j * 5;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5}::vector)`;
     });
     await client.query(
-      `INSERT INTO chunks (user_id, document_id, version_id, chunk_index, page_start, page_end,
-                           kind, heading, content, embedding)
-       VALUES ${rows.join(",")}`,
+      `INSERT INTO chunk_spans (chunk_id, user_id, version_id, content, embedding) VALUES ${rows.join(",")}`,
       params,
     );
   }

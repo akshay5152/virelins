@@ -51,6 +51,7 @@ Rules:
 - `npm run check` — format check, lint, typecheck and tests; must pass before every commit
   (`npm run format` and `npm run lint:fix` fix most issues automatically)
 - When fixing a parsing or retrieval bug, add a sample to `samples/` and a test in `api/test/` that fails without the fix
+- After changing retrieval, run `npm run eval:large -w api` (real models, two 120-page handbooks) as well as `npm run check`
 - `npm run migrate` — apply pending migrations (also runs on api start)
 
 ## Non-negotiable rules (these come from the user requirements in the brief)
@@ -58,7 +59,8 @@ Rules:
 1. **Privacy.** Every query touching documents, versions, chunks or messages MUST filter by
    `user_id`, and the user id MUST come from `currentUserId(req)` — never from the body, query
    string or URL. Return 404 (not 403) for another user's resource so ids can't be probed.
-   Never log document text, chunks, questions or answers.
+   Never log document text, chunks, questions or answers. The only exception is
+   `DEBUG_RETRIEVAL=true` (`chat/debug.ts`): off by default, announced at startup, for debugging.
 2. **No answer is better than a wrong answer.** The model answers only from retrieved chunks.
    If retrieval finds nothing relevant, say so instead of calling the model to guess.
    Never loosen the relevance gate without re-running the question set on several documents:

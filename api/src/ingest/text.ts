@@ -29,7 +29,12 @@ export function parseText(data: Buffer): ParsedDocument {
     }
 
     for (const line of lines.filter((l) => /^#{1,6}\s/.test(l))) {
-      blocks.push({ kind: "heading", page: null, lines: [line.replace(/^#+\s*/, "")] });
+      blocks.push({
+        kind: "heading",
+        page: null,
+        lines: [line.replace(/^#+\s*/, "")],
+        level: /^#+/.exec(line)![0].length,
+      });
     }
     const body = lines
       .filter((l) => !/^#{1,6}\s/.test(l))

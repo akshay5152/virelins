@@ -43,16 +43,28 @@ export function rerankerEnabled(): boolean {
 
 /** Highest relevance score of any passage for the question, or null if the reranker is unavailable. */
 export async function bestRerankScore(question: string, passages: string[]): Promise<number | null> {
+  const scores = await rerankScores(question, passages);
+  return scores && scores.length ? Math.max(...scores) : null;
+}
+
+/** Relevance score of each passage for the question, or null if the reranker is unavailable. */
+export async function rerankScores(question: string, passages: string[]): Promise<number[] | null> {
   if (!rerankerEnabled() || passages.length === 0) return null;
   try {
     const { tokenizer, model } = await getReranker();
-    const inputs = await tokenizer(new Array<string>(passages.length).fill(question), {
-      text_pair: passages,
-      padding: true,
-      truncation: true,
-    });
-    const { logits } = await model(inputs);
-    return Math.max(...Array.from(logits.data));
+    const scores: number[] = [];
+    // Small batches keep memory flat however many passages are scored.
+    for (let i = 0; i < passages.length; i += 16) {
+      const batch = passages.slice(i, i + 16);
+      const inputs = await tokenizer(new Array<string>(batch.length).fill(question), {
+        text_pair: batch,
+        padding: true,
+        truncation: true,
+      });
+      const { logits } = await model(inputs);
+      scores.push(...Array.from(logits.data));
+    }
+    return scores;
   } catch (err) {
     console.error("[rerank] unavailable, using similarity only:", (err as Error).message);
     return null;

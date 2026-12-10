@@ -35,7 +35,7 @@ export async function parseDocx(data: Buffer): Promise<ParsedDocument> {
       if (rows.length) blocks.push({ kind: "table", page: null, lines: rows });
     } else if (/^h[1-6]$/.test(tag)) {
       const text = clean(node.text);
-      if (text) blocks.push({ kind: "heading", page: null, lines: [text] });
+      if (text) blocks.push({ kind: "heading", page: null, lines: [text], level: Number(tag[1]) });
     } else if (tag === "ul" || tag === "ol") {
       for (const li of node.querySelectorAll("li")) {
         const text = clean(li.text);

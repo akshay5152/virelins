@@ -44,9 +44,15 @@ async function embedBatch(texts: string[]): Promise<number[][]> {
 }
 
 export async function embedPassages(texts: string[]): Promise<number[][]> {
-  const out: number[][] = [];
-  for (let i = 0; i < texts.length; i += BATCH) {
-    out.push(...(await embedBatch(texts.slice(i, i + BATCH))));
+  // A batch is padded to its longest text, so batching texts of similar length (sorted) wastes
+  // far less work than batching in document order, where a short span can sit next to a full
+  // chunk. Results go back in the original order.
+  const order = texts.map((_, i) => i).sort((a, b) => texts[a]!.length - texts[b]!.length);
+  const out = new Array<number[]>(texts.length);
+  for (let i = 0; i < order.length; i += BATCH) {
+    const ids = order.slice(i, i + BATCH);
+    const vectors = await embedBatch(ids.map((id) => texts[id]!));
+    ids.forEach((id, j) => (out[id] = vectors[j]!));
   }
   return out;
 }

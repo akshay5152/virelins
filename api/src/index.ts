@@ -6,6 +6,7 @@ import { pool } from "./db.js";
 import { errorHandler, HttpError } from "./lib/errors.js";
 import { warmUpEmbeddings } from "./ingest/embeddings.js";
 import { warmUpReranker } from "./chat/rerank.js";
+import { warnIfRetrievalDebugOn } from "./chat/debug.js";
 import { failInterruptedVersions } from "./ingest/pipeline.js";
 import { runMigrations } from "./migrate.js";
 import { authRouter } from "./routes/auth.js";
@@ -37,6 +38,7 @@ async function main() {
   await failInterruptedVersions();
   warmUpEmbeddings();
   warmUpReranker();
+  warnIfRetrievalDebugOn();
   app.listen(config.port, () => {
     console.log(`[api] listening on http://localhost:${config.port}`);
   });

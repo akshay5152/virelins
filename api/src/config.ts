@@ -35,6 +35,12 @@ const schema = z.object({
   RERANK_MODEL: z.string().default("Xenova/ms-marco-MiniLM-L-6-v2"),
   RERANK_FROM_SCORE: z.coerce.number().min(0).max(1).default(0.5),
   RERANK_MIN_SCORE: z.coerce.number().default(-7.5),
+  // Logs each question, the retrieved chunks (with text) and what was sent to the LLM.
+  // Off by default: it writes users' questions and document text to the logs.
+  DEBUG_RETRIEVAL: z
+    .string()
+    .default("false")
+    .transform((v) => v.toLowerCase() === "true"),
   GEMINI_BASE_URL: z.string().url().default("https://generativelanguage.googleapis.com/v1beta"),
 });
 
@@ -67,5 +73,6 @@ export const config = {
   rerankModel: env.RERANK_MODEL,
   rerankFromScore: env.RERANK_FROM_SCORE,
   rerankMinScore: env.RERANK_MIN_SCORE,
+  debugRetrieval: env.DEBUG_RETRIEVAL,
   geminiBaseUrl: env.GEMINI_BASE_URL,
 } as const;
